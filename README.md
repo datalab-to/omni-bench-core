@@ -33,3 +33,7 @@ Two limits are deliberate:
 - a dataset is a folder or an `hf://` address, never rows made in code, because a run folder records which
   dataset its answers are for; and
 - an adapter calls one row at a time; a model that batches is served, and its adapter calls the server.
+
+## Community
+
+Join the [Datalab Slack community](https://www.datalab.to/community?utm_source=gh-omni-bench-core&utm_medium=readme) to ask questions, share what you're building and hear about new releases. Report bugs and request features in [GitHub issues](https://github.com/datalab-to/omni-bench-core/issues).
