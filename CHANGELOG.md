@@ -1,7 +1,5 @@
 # Changelog
 
-omni-bench-core is the shared core of omni-parse-bench and omni-extract-bench.
-
 ## 0.14.1 - 2026-11-09
 
 New:
