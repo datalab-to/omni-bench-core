@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.14.2 - 2026-12-16
+
+New:
+
+- Batched adapters can override `Adapter.call_all(items, *, state, timeout)` instead of (or alongside)
+  `Adapter.call` to run external batch APIs through `Benchmark.predict` and `resume`. Overriding
+  `call_all` sets `Adapter.batched` to `True`, keeps scratch metadata under `.batch/` inside the run
+  folder, and lets the core apply `account_failure`, `read` (`unread` recovery), and plain-JSON checks
+  to each yielded `(row_id, Call | SystemFailed)`.
+- `errors.Pending` lets a batched adapter stop predicting cleanly while external batches are still in
+  flight, without marking unsettled rows failed and without grading, until a later `resume`.
+- `adapter.record` accepts `wall_s=None` and `timeout=None` for batch answers that have no per-row
+  wall time or per-row timeout.
+- `adapter.check` verifies that an adapter defines `call` or `call_all` matching `batched` before any
+  call, and `scorer.check` requires judge adapters to implement `call`.
+
+Fixed:
+
+- `Cost.reported` ignores non-finite floats (`NaN`, `inf`) instead of recording invalid JSON numbers.
+
 ## 0.14.1 - 2026-11-09
 
 New:
