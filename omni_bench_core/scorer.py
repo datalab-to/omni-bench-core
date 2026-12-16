@@ -556,6 +556,9 @@ def check(scorers: Sequence[Scorer]) -> None:
         if type(s).score is Scorer.score and type(s).score_all is Scorer.score_all:
             raise TypeError(f"{type(s).__name__} has neither score(pred, gold) nor score_all(rows, preds, golds); "
                             "write score, or score_all to score rows together")
+        for f in dataclasses.fields(s):
+            if isinstance(v := getattr(s, f.name), adapter.Adapter):
+                adapter.check(v)
     if not scorers:
         raise ValueError("a benchmark needs at least one scorer")
     if len(names := [s.folder_name for s in scorers]) != len(set(names)):
