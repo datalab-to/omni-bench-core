@@ -559,6 +559,9 @@ def check(scorers: Sequence[Scorer]) -> None:
         for f in dataclasses.fields(s):
             if isinstance(v := getattr(s, f.name), adapter.Adapter):
                 adapter.check(v)
+                if type(v).call is adapter.Adapter.call:
+                    raise TypeError(f"{type(s).__name__}'s judge {type(v).__name__} has no call(x, *, timeout); a "
+                                    "judge must implement call")
     if not scorers:
         raise ValueError("a benchmark needs at least one scorer")
     if len(names := [s.folder_name for s in scorers]) != len(set(names)):

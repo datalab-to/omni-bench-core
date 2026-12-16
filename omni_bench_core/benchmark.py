@@ -12,8 +12,6 @@ import concurrent.futures as cf
 import dataclasses
 import json
 import logging
-import threading
-import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -193,8 +191,6 @@ class Benchmark:
         if p.server is not None: r.served_by(p.server)
         self._read_unread(r, p.rows)
         work = collections.deque(x for x in p.rows if r.needs(x.id, p.retry_failed))
-        live: dict[cf.Future, data.Row] = {}
-        failure: BaseException | None = None
         if done := len(p.rows) - len(work):
             log.info("%s: %s", r.name, f"resuming: {done} of {errors.counted(len(p.rows), 'row')} done in an earlier "
                      f"run, {len(work)} to predict" if work else f"all {errors.counted(len(p.rows), 'row')} done in an "
@@ -202,6 +198,8 @@ class Benchmark:
         if r.system is not None and r.system.batched:
             self._predict_batched(p, work)
             return
+        live: dict[cf.Future, data.Row] = {}
+        failure: BaseException | None = None
         with progress.Board(r.name, len(work)) as board, executor(p.workers) as ex:
             try:
                 while True:
@@ -219,114 +217,57 @@ class Benchmark:
         if failure is not None: raise failure
 
     def _predict_batched(self, p: Plan, work: Sequence[data.Row]) -> None:
-        """Sends every needed row at once through `Adapter.call_all`, saving each as `save` is called. `Pending`
-        stops the run cleanly without marking unsettled rows failed and without grading."""
+        """Sends every needed row at once through `Adapter.call_all`, saving each `(row_id, Call | SystemFailed)`
+        it yields. `Pending` stops the run cleanly without marking unsettled rows failed and without grading."""
         if not work: return
         r = p.run
         assert r.system is not None
         system = r.system
-        adapter.check_keys(system)
         items = [(x.id, _row_input(self.task, x)) for x in work]
         inputs = dict(items)
-        state = r.folder / "batch"
+        state = r.folder / ".batch"
         state.mkdir(exist_ok=True)
-        lock, saved, closed = threading.Lock(), set(), False
+        saved: set[str] = set()
 
         with progress.Board(r.name, len(work)) as board:
-            def save(row_id: str, got: adapter.Call | None = None, error: errors.SystemFailed | None = None, *,
-                     attempts: int = 1, wall_s: float | None = None, spent: Iterable[adapter.Cost] = ()) -> None:
-                if row_id not in inputs:
-                    raise ValueError(f"{type(system).__name__}.call_all saved unknown row {row_id!r}")
-                with lock:
-                    if closed:
-                        raise ValueError(f"{type(system).__name__}.call_all called save({row_id!r}) after call_all "
-                                         "returned")
+            row_id: str | None = None
+            try:
+                for item in system.call_all(items, state=state, timeout=p.timeout):
+                    if not isinstance(item, tuple) or len(item) != 2:
+                        raise TypeError(f"{type(system).__name__}.call_all must yield (row_id, Call | SystemFailed), "
+                                        f"not {item!r}")
+                    row_id, result = item
+                    if row_id not in inputs:
+                        raise ValueError(f"{type(system).__name__}.call_all yielded unknown row {row_id!r}")
                     if row_id in saved:
-                        raise ValueError(f"{type(system).__name__}.call_all saved {row_id!r} more than once")
-                if got is None and error is None:
-                    raise ValueError(f"{type(system).__name__}.call_all saved {row_id!r} with neither a Call nor a "
-                                     "SystemFailed")
-                if got is not None and not isinstance(got, adapter.Call):
-                    raise TypeError(f"{type(system).__name__}.call_all saved {row_id!r} with got of type "
-                                    f"{type(got).__name__}, not adapter.Call")
-                if got is not None and not isinstance(got.cost, adapter.Cost):
-                    raise TypeError(f"{type(system).__name__}.call_all saved {row_id!r} with got.cost of type "
-                                    f"{type(got.cost).__name__}, not adapter.Cost")
-                if error is not None and not isinstance(error, errors.SystemFailed):
-                    raise TypeError(f"{type(system).__name__}.call_all saved {row_id!r} with error of type "
-                                    f"{type(error).__name__}, not errors.SystemFailed")
-                if error is not None and error.cost is not None and not isinstance(error.cost, adapter.Cost):
-                    raise TypeError(f"{type(system).__name__}.call_all saved {row_id!r} with error.cost of type "
-                                    f"{type(error.cost).__name__}, not adapter.Cost")
-                if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
-                    raise ValueError(f"attempts is {attempts!r}; give a positive whole number")
-                if wall_s is not None and (isinstance(wall_s, bool) or not isinstance(wall_s, (int, float))):
-                    raise TypeError(f"wall_s must be a float or None, not a {type(wall_s).__name__}")
-                if wall_s is not None and wall_s < 0:
-                    raise ValueError(f"wall_s is {wall_s}; give a non-negative number of seconds or None")
-                if isinstance(spent, (str, bytes)):
-                    raise TypeError("spent must hold adapter.Cost values")
-                try:
-                    spent_items = tuple(spent)
-                except TypeError:
-                    raise TypeError("spent must hold adapter.Cost values") from None
-                if not all(isinstance(c, adapter.Cost) for c in spent_items):
-                    raise TypeError("spent must hold adapter.Cost values")
-                if error is not None and system.account_failure(error):
-                    exc = PermissionError(f"{system.label}: {error}; fix the account (its key, its credits), then "
-                                          "resume the run")
-                    errors.noted(exc, type(system), f"predicting {row_id}")
-                    raise exc from error
-                all_spent = [*spent_items, *([error.cost] if error is not None and error.cost is not None else [])]
-                rec = adapter.record(system, got, error, attempts=attempts, timeout=p.timeout, wall_s=wall_s,
-                                     at=time.strftime("%Y-%m-%dT%H:%M:%S"), spent=all_spent)
-                if error is None:
-                    try:
-                        rec = adapter.reread(system, inputs[row_id], rec)
-                    except Exception as exc:
-                        if (unread := getattr(exc, "unread", None)) is not None:
-                            with lock:
-                                if closed:
-                                    raise ValueError(f"{type(system).__name__}.call_all called save({row_id!r}) "
-                                                     "after call_all returned") from None
-                                if row_id in saved:
-                                    raise ValueError(f"{type(system).__name__}.call_all saved {row_id!r} more than "
-                                                     "once") from None
-                                r.save(row_id, unread)
-                                saved.add(row_id)
-                            errors.noted(exc, type(system), f"reading the answer of {row_id}; the answer is saved, "
-                                         f"and is read again when you resume {r.name} after the fix")
-                        raise
-                with lock:
-                    if closed:
-                        raise ValueError(f"{type(system).__name__}.call_all called save({row_id!r}) after call_all "
-                                         "returned")
-                    if row_id in saved:
-                        raise ValueError(f"{type(system).__name__}.call_all saved {row_id!r} more than once")
+                        raise ValueError(f"{type(system).__name__}.call_all yielded {row_id!r} more than once")
+                    rec = adapter.settle(system, inputs[row_id], result)
                     r.save(row_id, rec)
                     saved.add(row_id)
                     board.saved(row_id, rec)
-
-            try:
-                system.call_all(items, state=state, timeout=p.timeout, save=save)
+                    row_id = None
             except errors.Pending:
+                log.info("%s: pending; resume %s to continue", r.name, r.name)
                 raise
             except KeyboardInterrupt:
                 log.warning("interrupted: settled rows are saved; resume %s to continue", r.name)
                 raise
             except Exception as exc:
-                if errors.refused(exc) and not getattr(exc, "__notes__", None):
+                if (unread := getattr(exc, "unread", None)) is not None and row_id is not None:
+                    r.save(row_id, unread)
+                    errors.noted(exc, type(system), f"reading the answer of {row_id}; the answer is saved, and is "
+                                 f"read again when you resume {r.name} after the fix")
+                elif errors.refused(exc) and not getattr(exc, "__notes__", None):
                     exc.add_note(f"{system.label} couldn't connect: the connection was refused. If it calls a server "
                                  "you run, start it (or pass its base_url), then resume the run")
                 elif not getattr(exc, "__notes__", None):
-                    errors.noted(exc, type(system), f"predicting {errors.counted(len(items), 'row')}")
+                    what = (f"predicting {row_id}" if row_id is not None
+                            else f"predicting {errors.counted(len(items), 'row')}")
+                    errors.noted(exc, type(system), what)
                 raise
-            finally:
-                with lock:
-                    closed = True
             if missing := [i for i, _ in items if i not in saved]:
-                raise ValueError(f"{type(system).__name__}.call_all returned without saving "
-                                 f"{errors.counted(len(missing), 'row')} (e.g. {', '.join(missing[:3])}); save "
+                raise ValueError(f"{type(system).__name__}.call_all returned without yielding "
+                                 f"{errors.counted(len(missing), 'row')} (e.g. {', '.join(missing[:3])}); yield "
                                  "every row or raise errors.Pending if batches are still in flight")
 
     def grade(self, run: runs.Run | str | Path, *, partial: bool = False, details: bool = True,

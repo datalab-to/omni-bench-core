@@ -27,9 +27,10 @@ CAP = 4000   # the most characters of a message or traceback written to a file
 class Pending(Exception):
     """A batched adapter still has rows in flight in an external batch.
 
-    Raise it from `Adapter.call_all` once every settled row has been saved through `save` and the rest are still
-    running elsewhere. `Benchmark.predict` and `Benchmark.run` let it propagate without marking unsettled rows
-    failed and without grading; resuming the run picks up the remaining rows from `state`."""
+    Raise it from `Adapter.call_all` after yielding every settled row, when the rest are still running elsewhere.
+    `Benchmark.predict` and `Benchmark.run` let it propagate without marking unsettled rows failed and without
+    grading; on `resume`, the core selects the remaining rows from `records/` and passes `state` back so the
+    adapter can pick up its batch ids."""
 
 
 class Unscored(Exception):

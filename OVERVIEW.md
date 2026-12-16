@@ -194,16 +194,18 @@ MyModel(served={"weights": "org/model", "revision": "<commit>", "vllm": "0.20.1"
 ```
 
 A system with an external batch API (submit a batch, poll, resume later) overrides
-`call_all(items, *, state, timeout, save)` instead of (or alongside) `call`. Overriding `call_all` makes `batched`
-True automatically; an adapter that switches between sync and batch via an option overrides `@property def batched`:
+`call_all(items, *, state, timeout)` instead of (or alongside) `call`. Overriding `call_all` makes `batched` True
+automatically; an adapter that switches between sync and batch via an option overrides `@property def batched`:
 
 - `items` holds `(row_id, input)` pairs for the rows the run still needs — never the row or its gold;
-- `state` is `batch/` inside the run folder, where the adapter keeps batch ids and other resumable metadata;
-- `save(row_id, got=None, error=None, *, attempts=1, wall_s=None, spent=())` is the core's callback, called as
-  each row settles: it checks the arguments, runs `read`, writes the record and updates the progress board (`wall_s`
-  defaults to `None` when a batch has no per-row latency); and
-- raising `errors.Pending` stops predicting without marking unsettled rows failed and without grading, so a
-  later `resume` picks up the remaining rows from `state` and finishes the run.
+- `state` is `.batch/` inside the run folder, where the adapter keeps batch ids and other resumable metadata (drop
+  a row from `state` once you yield it so `retry_failed` submits it fresh);
+- yield `(row_id, Call | SystemFailed)` as each row settles: the core enforces `account_failure`, runs `read`
+  (keeping `unread` answers on `read` bugs), checks plain JSON, writes the record (`wall_s: None`,
+  `timeout_s: None`) and updates the progress board. Unlike `call`, the adapter owns retries, backoff, batch
+  polling/timeouts (`timeout` is the caller's wait budget) and concurrency; and
+- raising `errors.Pending` after yielding settled rows stops predicting without marking unsettled rows failed and
+  without grading, so a later `resume` picks up the remaining rows from `records/` and passes `state` back.
 
 ### Run
 
@@ -216,7 +218,7 @@ the answers: the system and its options, the dataset, the manifest, the task, an
     settings.json                     the question: system, options, dataset, manifest, task and rows; the
                                       dataset's commit; and the timeout
     server.json                       for a served system: what its server said at each launch
-    batch/                            for a batched system: scratch metadata kept across resumes
+    .batch/                           for a batched system: scratch metadata kept across resumes
     records/a1.json                   everything about one row's call: output, raw answer, error, cost
     predictions/a1.json               just the output; this is what grading reads
     exact/                            one folder per scorer

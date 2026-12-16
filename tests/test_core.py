@@ -1283,7 +1283,7 @@ class BatchCopy(Copy):
     def batched(self) -> bool:
         return self.use_batch
 
-    def call_all(self, items, *, state, timeout, save):
+    def call_all(self, items, *, state, timeout):
         BATCH_SEEN.append(list(items))
         log_path = state / "launches.json"
         launches = json.loads(log_path.read_text()) if log_path.is_file() else []
@@ -1293,20 +1293,26 @@ class BatchCopy(Copy):
         for row_id, x in take:
             text = x.read_text()
             if "account" in text:
-                save(row_id, error=errors.SystemFailed("out of credits", status=402))
+                yield row_id, errors.SystemFailed("out of credits", status=402)
             elif "refuse" in text:
-                save(row_id, error=errors.SystemFailed("refused", status=400, sent={"batch": True},
-                                                       cost=adapter.Cost(usd=0.1), job_id="bjob-1"))
-            elif "late" in text:
-                save(row_id, got=adapter.Call(raw={"answer": text}, cost=adapter.Cost(usd=0.2), job_id="bjob-2"),
-                     error=errors.SystemTimeout("late batch reply"), spent=(adapter.Cost(usd=0.05),))
+                yield row_id, errors.SystemFailed("refused", status=400, sent={"batch": True},
+                                                  cost=adapter.Cost(usd=0.1), job_id="bjob-1")
             elif "garble" in text:
-                save(row_id, got=adapter.Call(raw="<garbled>", cost=adapter.Cost(usd=0.5)))
+                yield row_id, adapter.Call(raw="<garbled>", cost=adapter.Cost(usd=0.5))
             else:
-                save(row_id, got=adapter.Call(raw={"answer": text.upper() if self.upper else text},
-                                              cost=adapter.Cost(usd=0.25), sent={"batch": True}))
+                yield row_id, adapter.Call(raw={"answer": text.upper() if self.upper else text},
+                                           cost=adapter.Cost(usd=0.25), sent={"batch": True})
         if len(take) < len(items):
             raise errors.Pending(f"{len(items) - len(take)} rows still running")
+
+
+@dataclasses.dataclass(frozen=True)
+class PureBatch(adapter.Adapter):
+    """A batch-only adapter with no `call` and no explicit `batched` override."""
+
+    def call_all(self, items, *, state, timeout):
+        for row_id, x in items:
+            yield row_id, adapter.Call(raw={"text": x.read_text()}, cost=adapter.Cost(usd=0.1))
 
 
 def test_batched_adapter_predicts_grades_and_hides_gold(tmp: Path) -> None:
@@ -1322,8 +1328,8 @@ def test_batched_adapter_predicts_grades_and_hides_gold(tmp: Path) -> None:
     assert len(BATCH_SEEN) == 1 and [i for i, _ in BATCH_SEEN[0]] == ["a1", "a2", "b1", "b2"]
     assert all(isinstance(x, Path) and x.parent.name == "docs" for _, x in BATCH_SEEN[0])
     rec = json.loads((p.run.folder / "records" / "a1.json").read_text())
-    assert rec["cost"]["wall_s"] is None and rec["cost"]["usd"] == 0.25 and rec["cost"]["attempts"] == 1, rec
-    assert (p.run.folder / "batch" / "launches.json").is_file()
+    assert rec["cost"]["wall_s"] is None and rec["timeout_s"] is None and rec["cost"]["usd"] == 0.25, rec
+    assert (p.run.folder / ".batch" / "launches.json").is_file()
     # restore and dynamic batched=False work cleanly
     (p.run.folder / "predictions" / "a1.json").unlink()
     assert p.run.restore(b.rows()) == ["a1"] and b.grade(p.run)["scorers"]["exact"]["headline"] == 1.0
@@ -1331,6 +1337,9 @@ def test_batched_adapter_predicts_grades_and_hides_gold(tmp: Path) -> None:
     CALLS.clear()
     assert b.run(BatchCopy(use_batch=False), tmp / "runs")["scorers"]["exact"]["headline"] == 1.0
     assert BATCH_SEEN == [] and sorted(CALLS) == ["a1", "a2", "b1", "b2"]
+    # a pure batch-only adapter sets batched=True automatically with no stub call
+    assert PureBatch().batched is True
+    assert b.run(PureBatch(), tmp / "runs-pure")["scorers"]["exact"]["headline"] == 1.0
 
 
 def test_batched_pending_stops_before_grading_and_resumes(tmp: Path) -> None:
@@ -1349,29 +1358,47 @@ def test_batched_pending_stops_before_grading_and_resumes(tmp: Path) -> None:
     refused(b.grade, folder, match="2 rows never predicted")
     g = b.run(BatchCopy(settle=2), tmp / "runs", resume=folder.name)
     assert g["run"] == folder.name and g["scorers"]["exact"]["headline"] == 1.0 and g["cost"]["usd"] == 1.0, g
-    assert json.loads((folder / "batch" / "launches.json").read_text()) == [["a1", "a2", "b1", "b2"], ["b1", "b2"]]
+    assert json.loads((folder / ".batch" / "launches.json").read_text()) == [["a1", "a2", "b1", "b2"], ["b1", "b2"]]
     # resuming a finished batched run calls call_all zero times
     BATCH_SEEN.clear()
     assert b.run(BatchCopy(settle=2), tmp / "runs", resume=folder.name)["run"] == folder.name and BATCH_SEEN == []
 
+    # Pending raised before any row settles leaves no records and still resumes cleanly
+    @dataclasses.dataclass(frozen=True)
+    class SubmitThenCollect(adapter.Adapter):
+        def call_all(self, items, *, state, timeout):
+            flag = state / "submitted"
+            if not flag.exists():
+                flag.write_text("1")
+                raise errors.Pending("submitted")
+            for row_id, x in items:
+                yield row_id, adapter.Call(raw={"text": x.read_text()})
+
+    try:
+        b.run(SubmitThenCollect(), tmp / "runs-zero")
+    except errors.Pending:
+        pass
+    else:
+        raise AssertionError("Pending with zero rows saved did not stop Benchmark.run")
+    [f_zero] = (tmp / "runs-zero").iterdir()
+    assert list((f_zero / "records").iterdir()) == []
+    assert b.run(SubmitThenCollect(), tmp / "runs-zero", resume=f_zero.name)["scorers"]["exact"]["headline"] == 1.0
+
 
 def test_batched_failures_unreadable_account_and_reread(tmp: Path) -> None:
-    d = dataset(tmp / "d", {**TEXTS, "g1": ("other", "garble"), "t1": ("other", "late")})
+    d = dataset(tmp / "d", {**TEXTS, "g1": ("other", "garble")})
     b = bench(d)
     g = b.run(BatchCopy(), tmp / "runs")
     folder = tmp / "runs" / g["run"]
     s = g["scorers"]["exact"]
-    assert s["failed"] == {"system": 3, "unusable": 0, "no_answer": 0, "not_scored": 0}
-    assert abs(s["headline"] - 4 / 7) < 1e-9, s
-    # c1 ($0.1) + g1 ($0.5) + t1 ($0.2 + $0.05) + 4 ok ($1.0) = $1.85
-    assert abs(g["cost"]["usd"] - 1.85) < 1e-9, g["cost"]
+    assert s["failed"] == {"system": 2, "unusable": 0, "no_answer": 0, "not_scored": 0}
+    assert abs(s["headline"] - 4 / 6) < 1e-9, s
+    assert abs(g["cost"]["usd"] - 1.6) < 1e-9, g["cost"]     # c1 ($0.1) + g1 ($0.5) + 4 ok ($1.0)
     c1 = json.loads((folder / "records" / "c1.json").read_text())
     assert c1["error"]["status"] == 400 and c1["sent"] == {"batch": True} and c1["job_id"] == "bjob-1"
-    assert c1["cost"]["usd"] == 0.1 and c1["cost"]["wall_s"] is None
+    assert c1["cost"]["usd"] == 0.1 and c1["cost"]["wall_s"] is None and c1["timeout_s"] is None
     g1 = json.loads((folder / "records" / "g1.json").read_text())
     assert g1["raw"] == "<garbled>" and g1["output"] is None and g1["error"]["type"] == "Unreadable"
-    t1 = json.loads((folder / "records" / "t1.json").read_text())
-    assert t1["error"]["type"] == "SystemTimeout" and t1["raw"] == {"answer": "late"} and t1["cost"]["usd"] == 0.25
 
     @dataclasses.dataclass(frozen=True)
     class FixedBatch(BatchCopy):
@@ -1384,7 +1411,7 @@ def test_batched_failures_unreadable_account_and_reread(tmp: Path) -> None:
     assert b.reread(folder, FixedBatch()) == ["g1"] and BATCH_SEEN == []
     assert json.loads((folder / "predictions" / "g1.json").read_text()) == {"text": "<garbled>"}
 
-    # account failure raises PermissionError without writing a record
+    # account failure raises PermissionError in the core without writing a record, so the adapter can't swallow it
     b2 = bench(dataset(tmp / "d2", {"a1": ("letters", "hello"), "z9": ("other", "account")}))
     try:
         b2.run(BatchCopy(), tmp / "runs2")
@@ -1415,7 +1442,7 @@ def test_batched_read_bug_saves_unread_and_resumes_without_calling(tmp: Path) ->
     except KeyError as exc:
         assert len(exc.__notes__) == 1 and "reading the answer of a2" in exc.__notes__[0] and "is saved" in exc.__notes__[0], exc.__notes__
     else:
-        raise AssertionError("a bug in read inside batch save was not raised")
+        raise AssertionError("a bug in read inside batch settle was not raised")
     [folder] = (tmp / "runs").iterdir()
     rec = json.loads((folder / "records" / "a2.json").read_text())
     assert rec["unread"] and rec["raw"] == {"answer": "world"} and rec["error"] is None
@@ -1425,10 +1452,8 @@ def test_batched_read_bug_saves_unread_and_resumes_without_calling(tmp: Path) ->
     assert BATCH_SEEN == [] and g["scorers"]["exact"]["headline"] == 1.0, (BATCH_SEEN, g)
 
 
-def test_batched_save_validation_thread_safety_and_missing_override(tmp: Path) -> None:
-    import concurrent.futures as cf
-
-    b = bench(dataset(tmp / "d", {"a1": ("letters", "hello"), "a2": ("letters", "world")}))
+def test_adapter_check_refuses_missing_call_or_call_all_and_batch_only_judges(tmp: Path) -> None:
+    b = bench(dataset(tmp / "d", {"a1": ("letters", "hello")}))
 
     @dataclasses.dataclass(frozen=True)
     class NoCall(adapter.Adapter):
@@ -1439,139 +1464,65 @@ def test_batched_save_validation_thread_safety_and_missing_override(tmp: Path) -
         batched: ClassVar[bool] = True
 
     @dataclasses.dataclass(frozen=True)
-    class PureBatch(adapter.Adapter):
-        def call_all(self, items, *, state, timeout, save):
-            for row_id, x in items:
-                save(row_id, got=adapter.Call(raw={"text": x.read_text()}, cost=adapter.Cost(usd=0.1)))
-
-    @dataclasses.dataclass(frozen=True)
     class BatchOnlyOff(PureBatch):
         batched: ClassVar[bool] = False
 
-    refused(b.plan, NoCall(), tmp / "runs-nocall", match="NoCall has neither call")
-    refused(b.plan, NoCallAll(), tmp / "runs-missing", match="NoCallAll has batched=True but no call_all")
-    refused(b.plan, BatchOnlyOff(), tmp / "runs-off", match="BatchOnlyOff has batched=False but no call")
-    refused(adapter.predict, PureBatch(), tmp / "d" / "docs" / "a1.txt", match="PureBatch has no call")
-    assert PureBatch().batched is True
-    assert b.run(PureBatch(), tmp / "runs-pure")["scorers"]["exact"]["headline"] == 1.0
-
-    @dataclasses.dataclass(frozen=True)
-    class BadSave(Copy):
-        case: str = ""
-
-        def call_all(self, items, *, state, timeout, save):
-            match self.case:
-                case "unknown": save("zzz", got=adapter.Call(raw={"answer": "x"}))
-                case "dup":
-                    save("a1", got=adapter.Call(raw={"answer": "hello"}))
-                    save("a1", got=adapter.Call(raw={"answer": "hello"}))
-                case "neither": save("a1")
-                case "bad_got": save("a1", got={"answer": "hello"})
-                case "bad_err": save("a1", error=RuntimeError("boom"))
-                case "bad_err_cost": save("a1", error=errors.SystemFailed("bad", cost=0.1))
-                case "bad_raw": save("a1", got=adapter.Call(raw=object()))
-                case "bad_sent": save("a1", got=adapter.Call(raw={"answer": "hello"}, sent=object()))
-                case "bad_err_sent": save("a1", error=errors.SystemFailed("bad", sent=object()))
-                case "bad_attempts": save("a1", got=adapter.Call(raw={"answer": "hello"}), attempts=0)
-                case "bad_wall": save("a1", got=adapter.Call(raw={"answer": "hello"}), wall_s="1s")
-                case "neg_wall": save("a1", got=adapter.Call(raw={"answer": "hello"}), wall_s=-0.5)
-                case "nan_wall": save("a1", got=adapter.Call(raw={"answer": "hello"}), wall_s=float("nan"))
-                case "bad_spent": save("a1", got=adapter.Call(raw={"answer": "hello"}), spent=(1.0,))
-                case "str_spent": save("a1", got=adapter.Call(raw={"answer": "hello"}), spent="0.1")
-                case "int_spent": save("a1", got=adapter.Call(raw={"answer": "hello"}), spent=1)
-                case "unsaved": save("a1", got=adapter.Call(raw={"answer": "hello"}))
-                case "gen_spent":
-                    for row_id, x in items:
-                        save(row_id, got=adapter.Call(raw={"answer": x.read_text()}, cost=adapter.Cost(usd=0.2)),
-                             spent=(adapter.Cost(usd=0.05) for _ in range(2)))
-                case "threaded":
-                    with cf.ThreadPoolExecutor(max_workers=2) as ex:
-                        list(ex.map(lambda it: save(it[0], got=adapter.Call(raw={"answer": it[1].read_text()},
-                                                                            cost=adapter.Cost(usd=0.25))), items))
-
-    for case, match in (
-        ("unknown", "saved unknown row 'zzz'"),
-        ("dup", "saved 'a1' more than once"),
-        ("neither", "with neither a Call nor a SystemFailed"),
-        ("bad_got", "not adapter.Call"),
-        ("bad_err", "not errors.SystemFailed"),
-        ("bad_err_cost", "error.cost of type float, not adapter.Cost"),
-        ("bad_raw", "raw answer isn't plain JSON"),
-        ("bad_sent", "sent isn't plain JSON"),
-        ("bad_err_sent", "SystemFailed sent isn't plain JSON"),
-        ("bad_attempts", "attempts is 0"),
-        ("bad_wall", "wall_s must be a float or None"),
-        ("neg_wall", "wall_s is -0.5"),
-        ("nan_wall", "cost isn't plain JSON"),
-        ("bad_spent", "spent must hold adapter.Cost"),
-        ("str_spent", "spent must hold adapter.Cost"),
-        ("int_spent", "spent must hold adapter.Cost"),
-        ("unsaved", "returned without saving 1 row"),
-    ):
-        refused(b.run, BadSave(case=case), tmp / f"runs-{case}", match=match)
-
-    # spent passed as a generator keeps every prior cost
-    g_gen = b.run(BadSave(case="gen_spent"), tmp / "runs-gen")
-    assert abs(g_gen["cost"]["usd"] - 0.6) < 1e-9, g_gen
-
-    # non-bool batched is refused in plan
     @dataclasses.dataclass(frozen=True)
     class BadBatched(PureBatch):
         batched: ClassVar[Any] = "false"
 
+    refused(b.plan, NoCall(), tmp / "runs-nocall", match="NoCall has neither call")
+    refused(b.plan, NoCallAll(), tmp / "runs-missing", match="NoCallAll has batched=True but no call_all")
+    refused(b.plan, BatchOnlyOff(), tmp / "runs-off", match="BatchOnlyOff has batched=False but no call")
     refused(b.plan, BadBatched(), tmp / "runs-bad-batched", match="BadBatched.batched must be a bool")
+    refused(adapter.predict, PureBatch(), tmp / "d" / "docs" / "a1.txt", match="PureBatch has no call")
 
-    # late save called after call_all returns is refused
-    leaked: list[Any] = []
-
-    @dataclasses.dataclass(frozen=True)
-    class LeaksSave(PureBatch):
-        def call_all(self, items, *, state, timeout, save):
-            leaked.append(save)
-            for row_id, x in items:
-                save(row_id, got=adapter.Call(raw={"text": x.read_text()}))
-
-    b.run(LeaksSave(), tmp / "runs-leak")
-    refused(leaked[0], "a1", got=adapter.Call(raw={"text": "late"}), match="after call_all returned")
-
-    # resume with retry_failed=True re-asks transient batch failures and replaces their records
-    flaky_calls: list[list[str]] = []
-
-    @dataclasses.dataclass(frozen=True)
-    class FlakyBatch(adapter.Adapter):
-        def call_all(self, items, *, state, timeout, save):
-            flaky_calls.append([i for i, _ in items])
-            for row_id, x in items:
-                if len(flaky_calls) == 1 and row_id == "a2":
-                    save(row_id, error=errors.SystemFailed("busy", status=503, cost=adapter.Cost(usd=0.05)))
-                else:
-                    save(row_id, got=adapter.Call(raw={"text": x.read_text()}, cost=adapter.Cost(usd=0.1)))
-
-    g_flaky = b.run(FlakyBatch(), tmp / "runs-flaky")
-    assert g_flaky["scorers"]["exact"]["headline"] == 0.5
-    g_fixed = b.run(FlakyBatch(), tmp / "runs-flaky", resume=g_flaky["run"], retry_failed=True)
-    assert g_fixed["scorers"]["exact"]["headline"] == 1.0 and flaky_calls == [["a1", "a2"], ["a2"]]
-
-    # refused connection inside call_all gets the connect note
-    @dataclasses.dataclass(frozen=True)
-    class RefusedBatch(PureBatch):
-        def call_all(self, items, *, state, timeout, save):
-            raise ConnectionRefusedError("no server")
-
-    try:
-        b.run(RefusedBatch(), tmp / "runs-refused")
-    except ConnectionRefusedError as exc:
-        assert "couldn't connect" in exc.__notes__[0], exc.__notes__
-    else:
-        raise AssertionError("ConnectionRefusedError in call_all was not raised")
-
-    # scorer.check refuses a judge adapter with neither call nor call_all, and scorer.ask refuses a batch-only judge
     @dataclasses.dataclass(frozen=True)
     class BadJudgeScorer(Exact):
         judge: adapter.Adapter = NoCall()
 
+    @dataclasses.dataclass(frozen=True)
+    class BatchJudgeScorer(Exact):
+        judge: adapter.Adapter = PureBatch()
+
     refused(bench, tmp / "d", BadJudgeScorer(), match="NoCall has neither call")
+    refused(bench, tmp / "d", BatchJudgeScorer(), match="PureBatch has no call")
     refused(scorer.ask, PureBatch(), tmp / "d" / "docs" / "a1.txt", match="PureBatch has no call")
+
+
+def test_batched_yield_validation_and_missing_rows(tmp: Path) -> None:
+    b = bench(dataset(tmp / "d", {"a1": ("letters", "hello"), "a2": ("letters", "world")}))
+
+    @dataclasses.dataclass(frozen=True)
+    class BadYield(Copy):
+        case: str = ""
+
+        def call_all(self, items, *, state, timeout):
+            match self.case:
+                case "shape": yield "a1"
+                case "unknown": yield "zzz", adapter.Call(raw={"answer": "x"})
+                case "dup":
+                    yield "a1", adapter.Call(raw={"answer": "hello"})
+                    yield "a1", adapter.Call(raw={"answer": "hello"})
+                case "bad_res": yield "a1", {"answer": "hello"}
+                case "bad_cost": yield "a1", adapter.Call(raw={"answer": "hello"}, cost=0.1)
+                case "bad_raw": yield "a1", adapter.Call(raw=object())
+                case "bad_sent": yield "a1", adapter.Call(raw={"answer": "hello"}, sent=object())
+                case "bad_err_sent": yield "a1", errors.SystemFailed("bad", sent=object())
+                case "unsaved": yield "a1", adapter.Call(raw={"answer": "hello"})
+
+    for case, match in (
+        ("shape", "must yield (row_id, Call | SystemFailed)"),
+        ("unknown", "yielded unknown row 'zzz'"),
+        ("dup", "yielded 'a1' more than once"),
+        ("bad_res", "must yield (row_id, Call | SystemFailed)"),
+        ("bad_cost", "Call.cost of type float, not adapter.Cost"),
+        ("bad_raw", "raw answer isn't plain JSON"),
+        ("bad_sent", "sent isn't plain JSON"),
+        ("bad_err_sent", "SystemFailed sent isn't plain JSON"),
+        ("unsaved", "returned without yielding 1 row"),
+    ):
+        refused(b.run, BadYield(case=case), tmp / f"runs-{case}", match=match)
 
     # non-JSON output from read stops and keeps unread record
     @dataclasses.dataclass(frozen=True)
@@ -1583,10 +1534,49 @@ def test_batched_save_validation_thread_safety_and_missing_override(tmp: Path) -
     [f_out] = (tmp / "runs-bad-output").iterdir()
     assert json.loads((f_out / "records" / "a1.json").read_text())["unread"]
 
-    # a bug raised directly by call_all is noted and stops the run
+
+def test_batched_retry_failed_interrupt_errors_and_served(tmp: Path) -> None:
+    b = bench(dataset(tmp / "d", {"a1": ("letters", "hello"), "a2": ("letters", "world")}))
+
+    # resume with retry_failed=True re-asks transient batch failures and replaces their records
+    flaky_calls: list[list[str]] = []
+
     @dataclasses.dataclass(frozen=True)
-    class BuggyBatch(Copy):
-        def call_all(self, items, *, state, timeout, save):
+    class FlakyBatch(adapter.Adapter):
+        def call_all(self, items, *, state, timeout):
+            flaky_calls.append([i for i, _ in items])
+            for row_id, x in items:
+                if len(flaky_calls) == 1 and row_id == "a2":
+                    yield row_id, errors.SystemFailed("busy", status=503, cost=adapter.Cost(usd=0.05))
+                else:
+                    yield row_id, adapter.Call(raw={"text": x.read_text()}, cost=adapter.Cost(usd=0.1))
+
+    g_flaky = b.run(FlakyBatch(), tmp / "runs-flaky")
+    assert g_flaky["scorers"]["exact"]["headline"] == 0.5
+    g_fixed = b.run(FlakyBatch(), tmp / "runs-flaky", resume=g_flaky["run"], retry_failed=True)
+    assert g_fixed["scorers"]["exact"]["headline"] == 1.0 and flaky_calls == [["a1", "a2"], ["a2"]]
+
+    # KeyboardInterrupt inside call_all keeps already-yielded rows
+    @dataclasses.dataclass(frozen=True)
+    class InterruptedBatch(adapter.Adapter):
+        def call_all(self, items, *, state, timeout):
+            yield items[0][0], adapter.Call(raw={"text": items[0][1].read_text()})
+            raise KeyboardInterrupt
+
+    try:
+        b.run(InterruptedBatch(), tmp / "runs-int")
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("KeyboardInterrupt in call_all was not raised")
+    [f_int] = (tmp / "runs-int").iterdir()
+    assert sorted(p.stem for p in (f_int / "records").iterdir()) == ["a1"]
+
+    # a bug raised directly by call_all is noted with the row count, not an earlier yielded row
+    @dataclasses.dataclass(frozen=True)
+    class BuggyBatch(adapter.Adapter):
+        def call_all(self, items, *, state, timeout):
+            yield items[0][0], adapter.Call(raw={"text": items[0][1].read_text()})
             return {}["missing"]
 
     try:
@@ -1596,15 +1586,46 @@ def test_batched_save_validation_thread_safety_and_missing_override(tmp: Path) -
     else:
         raise AssertionError("a bug in call_all was not raised")
 
+    # refused connection inside call_all gets the connect note
+    @dataclasses.dataclass(frozen=True)
+    class RefusedBatch(PureBatch):
+        def call_all(self, items, *, state, timeout):
+            raise ConnectionRefusedError("no server")
+            yield  # pragma: no cover
+
+    try:
+        b.run(RefusedBatch(), tmp / "runs-refused")
+    except ConnectionRefusedError as exc:
+        assert "couldn't connect" in exc.__notes__[0], exc.__notes__
+    else:
+        raise AssertionError("ConnectionRefusedError in call_all was not raised")
+
     # a missing input file after planning keeps the disappeared-input note
     p_gone = b.plan(BatchCopy(), tmp / "runs-gone")
     (tmp / "d" / "docs" / "a2.txt").unlink()
     refused(b.predict, p_gone, match="the input of row a2 disappeared after the run was planned")
     (tmp / "d" / "docs" / "a2.txt").write_text("world")
 
-    # concurrent save calls from threads work cleanly
-    g = b.run(BadSave(case="threaded"), tmp / "runs-threaded")
-    assert g["scorers"]["exact"]["headline"] == 1.0 and g["cost"]["usd"] == 0.5, g
+    # Served + call_all writes both server.json and .batch/
+    @dataclasses.dataclass(frozen=True, kw_only=True)
+    class ServedBatch(adapter.Served):
+        def server(self, *, timeout):
+            return {"weights": "org/model"}
+
+        def call_all(self, items, *, state, timeout):
+            (state / "ok").write_text("1")
+            for row_id, x in items:
+                yield row_id, adapter.Call(raw={"text": x.read_text()})
+
+    g_served = b.run(ServedBatch(served={"weights": "org/model"}, base_url="http://127.0.0.1:8000"), tmp / "runs-served")
+    f_served = tmp / "runs-served" / g_served["run"]
+    assert g_served["scorers"]["exact"]["headline"] == 1.0 and (f_served / "server.json").is_file()
+    assert (f_served / ".batch" / "ok").is_file()
+
+    # Cost.reported drops non-finite values instead of breaking record on the sync path
+    assert adapter.Cost.reported(float("nan"), "usage.cost").usd is None
+    assert adapter.Cost.reported(float("inf"), "usage.cost").usd is None
+    assert adapter.Cost.reported(0.25, "usage.cost").usd == 0.25
 
 
 if __name__ == "__main__":
