@@ -34,8 +34,8 @@ grade again, with a new or fixed scorer, without calling the system.
 ## The pieces
 
 There are five pieces. For three of them you choose an existing one (a benchmark package ships its task, its
-systems and its scorers) or subclass your own: `Task`, `Adapter` and `Scorer` are abstract base classes, and
-Python refuses an instance that's missing a required method. The other two you use as they are.
+systems and its scorers) or subclass your own: `Task`, `Adapter` and `Scorer` are base classes whose required
+methods are checked before any call. The other two you use as they are.
 
 | piece | what it is | how you use it |
 | --- | --- | --- |
@@ -128,8 +128,8 @@ task is the dataset, the manifest, the scorers or the system, which the run name
 An adapter is how to call one system. It is a frozen dataclass whose fields are the system's options, so one
 instance is one configuration: `Datalab(mode="balanced")` and `Datalab(mode="accurate")` are two runs. It has:
 
-- `call(input)`, abstract: calls the system and returns a `Call`, the answer as received (`raw`) and what
-  the system said it cost (`cost`), or raises `SystemFailed`; and
+- `call(input)`: calls the system for one input and returns a `Call`, the answer as received (`raw`) and what
+  the system said it cost (`cost`), or raises `SystemFailed` (or write `call_all` for an external batch API); and
 - `read(raw, input)`: turns the raw answer into the output the scorers read; by default `raw` itself.
 
 ```python
@@ -193,6 +193,20 @@ class MyModel(adapter.Served):
 MyModel(served={"weights": "org/model", "revision": "<commit>", "vllm": "0.20.1", "args": ["--max-model-len 8192"]})
 ```
 
+A system with an external batch API (submit a batch, poll, resume later) overrides
+`call_all(items, *, state, timeout)` instead of (or alongside) `call`. Overriding `call_all` makes `batched` True
+automatically; an adapter that switches between sync and batch via an option overrides `@property def batched`:
+
+- `items` holds `(row_id, input)` pairs for the rows the run still needs — never the row or its gold;
+- `state` is `.batch/` inside the run folder, where the adapter keeps batch ids and other resumable metadata (drop
+  a row from `state` once you yield it so `retry_failed` submits it fresh);
+- yield `(row_id, Call | SystemFailed)` as each row settles: the core enforces `account_failure`, runs `read`
+  (keeping `unread` answers on `read` bugs), checks plain JSON, writes the record (`wall_s: None`,
+  `timeout_s: None`) and updates the progress board. Unlike `call`, the adapter owns retries, backoff, batch
+  polling/timeouts (`timeout` is the caller's wait budget) and concurrency; and
+- raising `errors.Pending` after yielding settled rows stops predicting without marking unsettled rows failed and
+  without grading, so a later `resume` picks up the remaining rows from `records/` and passes `state` back.
+
 ### Run
 
 A run is one system's answers to one exact question, kept in a folder. The question is everything that changes
@@ -204,6 +218,7 @@ the answers: the system and its options, the dataset, the manifest, the task, an
     settings.json                     the question: system, options, dataset, manifest, task and rows; the
                                       dataset's commit; and the timeout
     server.json                       for a served system: what its server said at each launch
+    .batch/                           for a batched system: scratch metadata kept across resumes
     records/a1.json                   everything about one row's call: output, raw answer, error, cost
     predictions/a1.json               just the output; this is what grading reads
     exact/                            one folder per scorer
@@ -399,8 +414,9 @@ b.run(Copy(upper=True), out="runs")          # another configuration is another 
     +-- plan(system, out)     checks everything before any call: the options, the API keys, the rows, their
     |                         input files and golds. Returns a Plan: the run, and the rows to predict.
     |
-    +-- predict(plan)         calls the system on each row with no record, `workers` at a
-    |                         time, and saves each record as it arrives. A table shows the progress.
+    +-- predict(plan)         calls the system on each row with no record (`workers` at a time, or
+    |                         through `call_all` for a batched adapter), and saves each record as it
+    |                         arrives. A table shows the progress.
     |
     +-- grade(run)            each scorer grades the run over its rows; returns the summaries and the
                               run's cost. It refuses a run that isn't finished.
@@ -463,6 +479,7 @@ What that means, case by case:
 | a model server you host isn't running | the run stops and says so | not yet | start it, then resume the run |
 | an adapter's or a scorer's code raises anything else (a bug) | the run stops and the exception is raised as it is, with a note naming the class and the row; an answer `read` crashed on is kept, unread | not yet | fix it (or report it to the package's authors); resume the run after the fix, which reads kept answers again with no call |
 | you stop the run (Ctrl-C, a closed laptop) | nothing is lost | not yet | resume the run |
+| a batched adapter still has rows in flight (`Pending`) | the run stops without grading; settled rows are saved | not yet | resume the run later |
 | a judge doesn't answer for a row | grading says that row isn't scored | not yet | grade again (kept scores aren't paid for again) |
 | you grade while rows are "not yet" | grading refuses and names the rows | — | finish them, or grade with `partial=True` to count them failed |
 | you change the system, options, dataset, manifest or rows | a new run folder is used | — | nothing; the old folder is untouched |

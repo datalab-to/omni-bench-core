@@ -114,6 +114,7 @@ class Benchmark:
         if not isinstance(system, adapter.Adapter):
             raise TypeError(f"{system!r} is not one adapter instance; make one, e.g. Datalab(mode='accurate'). A run "
                             "is one system: to compare systems, run each")
+        adapter.check(system)
         if not timeout > 0:
             raise ValueError(f"timeout is {timeout}; give the seconds a row may take, a positive number")
         if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
@@ -171,14 +172,16 @@ class Benchmark:
         chose = "; ".join(f"{k} {said(v)}" for k, v in p.question["rows"].items())
         out = [f"{self.task.name} on {self.dataset} ({self.manifest}): {errors.counted(len(p.rows), 'row')}"
                f"{f' ({chose})' if chose else ''}, graded by {', '.join(s.name for s in self.scorers)}"]
+        how = "batched" if p.run.system is not None and p.run.system.batched else f"{p.workers} at a time"
         out.append(f"  {p.run.folder} ({'resumed' if p.run.settings() else 'a new run'}): "
-                   f"{sum(p.run.needs(x.id, p.retry_failed) for x in p.rows)} to predict, {p.workers} at a time")
+                   f"{sum(p.run.needs(x.id, p.retry_failed) for x in p.rows)} to predict, {how}")
         return "\n".join(out)
 
     def predict(self, p: Plan, executor: Callable[[int], cf.Executor] = cf.ThreadPoolExecutor) -> None:
-        """Sends every row the run lacks to its system, `p.workers` at a time, and saves each answer as it arrives.
-        An exception (an account, a refused connection, a bug) or an interrupt stops the run once the calls in
-        flight are saved; `plan(..., resume=<its name>)` continues it.
+        """Sends every row the run lacks to its system, `p.workers` at a time (or all at once through `call_all`
+        when `system.batched` is True), and saves each answer as it arrives. An exception (an account, a refused
+        connection, a bug) or an interrupt stops the run once the calls in flight are saved; `errors.Pending` stops
+        a batched run cleanly without failing unsettled rows; `plan(..., resume=<its name>)` continues it.
 
         `executor` makes the pool from a number of workers: threads by default. Another executor (processes, a
         cluster) runs `predict_row` elsewhere, while this machine chooses the rows and saves every record. A
@@ -188,12 +191,15 @@ class Benchmark:
         if p.server is not None: r.served_by(p.server)
         self._read_unread(r, p.rows)
         work = collections.deque(x for x in p.rows if r.needs(x.id, p.retry_failed))
-        live: dict[cf.Future, data.Row] = {}
-        failure: BaseException | None = None
         if done := len(p.rows) - len(work):
             log.info("%s: %s", r.name, f"resuming: {done} of {errors.counted(len(p.rows), 'row')} done in an earlier "
                      f"run, {len(work)} to predict" if work else f"all {errors.counted(len(p.rows), 'row')} done in an "
                      "earlier run; nothing to predict")
+        if r.system is not None and r.system.batched:
+            self._predict_batched(p, work)
+            return
+        live: dict[cf.Future, data.Row] = {}
+        failure: BaseException | None = None
         with progress.Board(r.name, len(work)) as board, executor(p.workers) as ex:
             try:
                 while True:
@@ -209,6 +215,60 @@ class Benchmark:
                 for f in cf.as_completed(live): _saved(r, live[f], f, board)
                 raise
         if failure is not None: raise failure
+
+    def _predict_batched(self, p: Plan, work: Sequence[data.Row]) -> None:
+        """Sends every needed row at once through `Adapter.call_all`, saving each `(row_id, Call | SystemFailed)`
+        it yields. `Pending` stops the run cleanly without marking unsettled rows failed and without grading."""
+        if not work: return
+        r = p.run
+        assert r.system is not None
+        system = r.system
+        items = [(x.id, _row_input(self.task, x)) for x in work]
+        inputs = dict(items)
+        state = r.folder / ".batch"
+        state.mkdir(exist_ok=True)
+        saved: set[str] = set()
+
+        with progress.Board(r.name, len(work)) as board:
+            row_id: str | None = None
+            try:
+                for item in system.call_all(items, state=state, timeout=p.timeout):
+                    if not isinstance(item, tuple) or len(item) != 2:
+                        raise TypeError(f"{type(system).__name__}.call_all must yield (row_id, Call | SystemFailed), "
+                                        f"not {item!r}")
+                    row_id, result = item
+                    if row_id not in inputs:
+                        raise ValueError(f"{type(system).__name__}.call_all yielded unknown row {row_id!r}")
+                    if row_id in saved:
+                        raise ValueError(f"{type(system).__name__}.call_all yielded {row_id!r} more than once")
+                    rec = adapter.settle(system, inputs[row_id], result)
+                    r.save(row_id, rec)
+                    saved.add(row_id)
+                    board.saved(row_id, rec)
+                    row_id = None
+            except errors.Pending:
+                log.info("%s: pending; resume %s to continue", r.name, r.name)
+                raise
+            except KeyboardInterrupt:
+                log.warning("interrupted: settled rows are saved; resume %s to continue", r.name)
+                raise
+            except Exception as exc:
+                if (unread := getattr(exc, "unread", None)) is not None and row_id is not None:
+                    r.save(row_id, unread)
+                    errors.noted(exc, type(system), f"reading the answer of {row_id}; the answer is saved, and is "
+                                 f"read again when you resume {r.name} after the fix")
+                elif errors.refused(exc) and not getattr(exc, "__notes__", None):
+                    exc.add_note(f"{system.label} couldn't connect: the connection was refused. If it calls a server "
+                                 "you run, start it (or pass its base_url), then resume the run")
+                elif not getattr(exc, "__notes__", None):
+                    what = (f"predicting {row_id}" if row_id is not None
+                            else f"predicting {errors.counted(len(items), 'row')}")
+                    errors.noted(exc, type(system), what)
+                raise
+            if missing := [i for i, _ in items if i not in saved]:
+                raise ValueError(f"{type(system).__name__}.call_all returned without yielding "
+                                 f"{errors.counted(len(missing), 'row')} (e.g. {', '.join(missing[:3])}); yield "
+                                 "every row or raise errors.Pending if batches are still in flight")
 
     def grade(self, run: runs.Run | str | Path, *, partial: bool = False, details: bool = True,
               write: bool = True) -> dict[str, Any]:
@@ -295,16 +355,19 @@ def _headline(s: dict[str, Any]) -> str:
             f"failed: {failed}")
 
 
-def predict_row(t: task.Task, system: adapter.Adapter, row: data.Row, timeout: float) -> dict[str, Any]:
-    """One row's record, computed but not saved: what an executor runs. It takes only frozen dataclasses, so it
-    can be sent to another process or machine, which gives the row its own paths first."""
+def _row_input(t: task.Task, row: data.Row) -> Any:
     try:
-        x = t.input(row)
+        return t.input(row)
     except FileNotFoundError as exc:
         exc.add_note(f"the input of row {row.id} disappeared after the run was planned; restore it and resume the "
                      "run")
         raise
-    return adapter.predict(system, x, timeout=timeout)
+
+
+def predict_row(t: task.Task, system: adapter.Adapter, row: data.Row, timeout: float) -> dict[str, Any]:
+    """One row's record, computed but not saved: what an executor runs. It takes only frozen dataclasses, so it
+    can be sent to another process or machine, which gives the row its own paths first."""
+    return adapter.predict(system, _row_input(t, row), timeout=timeout)
 
 
 def _saved(r: runs.Run, x: data.Row, f: cf.Future, board: progress.Board) -> BaseException | None:

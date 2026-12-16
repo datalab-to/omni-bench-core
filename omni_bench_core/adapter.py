@@ -3,9 +3,9 @@
 - `Adapter`: the class to subclass for a system, and `Served`, for one whose answers come from a server we run;
 - `Call` and `Cost`: what `Adapter.call` returns;
 - `Budget`, `PollRetry` and `reading`: helpers for writing `call` and `read`;
-- `predict`, `record` and `reread`: one row's call under the rules, and its record;
+- `predict`, `settle`, `record` and `reread`: a row's call or batch result under the rules, and its record;
 - `configure`: an adapter or a scorer from a config's options, checked;
-- `check_served`: a served system's server, checked against what its `served` says; and
+- `check` and `check_served`: an adapter's call methods, and a served system's server, checked before any call; and
 - `retryable`: whether a recorded failure may succeed in a later run.
 """
 
@@ -15,11 +15,13 @@ import abc
 import contextlib
 import dataclasses
 import difflib
+import math
 import os
 import re
 import time
 import typing
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any, ClassVar, NamedTuple, final
 
 from omni_bench_core import errors
@@ -52,9 +54,9 @@ class Cost(NamedTuple):
 
     @classmethod
     def reported(cls, value: Any, source: str, *, cents: bool = False, **extra: Any) -> Cost:
-        """The cost the system stated, or an empty `Cost` when `value` isn't a number (a JSON `true` isn't a
-        price, though `True` is an int). `cents=True` converts cents to dollars."""
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
+        """The cost the system stated, or an empty `Cost` when `value` isn't a finite number (a JSON `true` isn't
+        a price, though `True` is an int). `cents=True` converts cents to dollars."""
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
             return cls(**extra)
         return cls(usd=round(float(value) / (100.0 if cents else 1.0), 6), source=source, **extra)
 
@@ -77,7 +79,7 @@ class Call(NamedTuple):
 class Adapter[I](abc.ABC):
     """One system. An instance is one configuration of it, such as `Datalab(mode="accurate")`.
 
-    An adapter is a frozen dataclass with one abstract method:
+    An adapter is a frozen dataclass with `call` (one input at a time) or `call_all` (all needed rows at once):
 
         @dataclasses.dataclass(frozen=True)
         class Tesseract(adapter.Adapter):
@@ -103,10 +105,17 @@ class Adapter[I](abc.ABC):
         label            the run folder's name before its run id; `name`
         account_failure  whether a failure is the account's (stops the run); 401, 402 or `ACCOUNT_MARKERS`
         missing_keys     the `keys` not set; override when an option can stand in for a key
+        call_all         sends all needed rows at once and yields `(row_id, Call | SystemFailed)` as each settles;
+                         for external batch APIs
+        batched          whether `Benchmark.predict` calls `call_all` instead of `call`; True whenever `call_all`
+                         is overridden, or override as a property to switch via an option
 
-    `predict` applies the rules to every call, so no adapter writes them: one time budget per row, transient
-    failures retried, a `SystemFailed` recorded, and an account failure or refused connection raised. To run
-    many rows at once on one model, serve the model and have the adapter call the server.
+    For `call`, `predict` applies all rules: one time budget per row, transient failures retried, `SystemFailed`
+    recorded, and account failures or refused connections raised. For `call_all`, the core applies account
+    failures, refused connections, `read` bugs (`unread` recovery), plain JSON checks and `Pending`; the adapter
+    owns retries, backoff, batch polling/timeouts and concurrency. To run many rows at once on one local model,
+    serve the model and have the adapter call the server; for an external batch API (submit, poll, resume),
+    override `call_all` instead of (or alongside) `call`.
     """
 
     name: ClassVar[str]
@@ -121,11 +130,32 @@ class Adapter[I](abc.ABC):
         if "name" not in cls.__dict__:
             cls.name = re.sub(r"(?<!^)(?=[A-Z])", "_", cls.__name__).lower()
 
-    @abc.abstractmethod
+    @property
+    def batched(self) -> bool:
+        """Whether `Benchmark.predict` calls `call_all` instead of `call` per row: True whenever `call_all` is
+        overridden. Override as a property when one adapter switches between sync and batch via an option."""
+        return type(self).call_all is not Adapter.call_all
+
     def call(self, x: I, *, timeout: float) -> Call:
         """Asks the system about one input, and returns its answer as received. Raise `errors.SystemFailed` on a
         failure, never return an empty answer. `timeout` is the seconds left in the row's budget; a call that
-        polls spends it with a `Budget`."""
+        polls spends it with a `Budget`. Not abstract, since `call_all` can replace it; an adapter with neither is
+        refused (`check`)."""
+        raise NotImplementedError(f"{type(self).__name__} has no call(x, *, timeout)")
+
+    def call_all(self, items: Sequence[tuple[str, I]], *, state: Path,
+                 timeout: float) -> Iterable[tuple[str, Call | errors.SystemFailed]]:
+        """Asks the system about every row the run still needs at once, when `batched` is True. `items` is
+        `(row_id, input)` pairs — never the row or its gold. `state` is `.batch/` inside the run folder, for batch
+        ids and other resumable metadata (drop a row from `state` once you yield it so `retry_failed` submits it
+        fresh). `timeout` is the caller's poll/wait budget; the core does not enforce a per-row timeout and records
+        `wall_s: None` and `timeout_s: None`.
+
+        Yield `(row_id, Call | SystemFailed)` as each row settles: the core checks it, enforces `account_failure`,
+        runs `read`, writes the record and updates progress. Raise `errors.Pending` after yielding settled rows
+        when external batches are still in flight so the run stops without failing unsettled rows and without
+        grading."""
+        raise NotImplementedError(f"{type(self).__name__} has batched=True but no call_all(items, *, state, timeout)")
 
     def read(self, raw: Any, x: I) -> Any:
         """The output in a raw answer: what predictions/<id>.json holds and every scorer reads. Raise
@@ -320,6 +350,24 @@ def configure[A](cls: type[A], options: Mapping[str, Any] | None = None) -> A:
     return cls(**options)
 
 
+def check(a: Adapter) -> None:
+    """Refuses an adapter that can't predict: one with neither `call` nor `call_all`, a non-bool `batched`,
+    `batched=True` without `call_all`, or `batched=False` without `call`."""
+    cls = type(a)
+    has_call = cls.call is not Adapter.call
+    has_all = cls.call_all is not Adapter.call_all
+    if not has_call and not has_all:
+        raise TypeError(f"{cls.__name__} has neither call(x, *, timeout) nor call_all(items, *, state, timeout); "
+                        "write call, or call_all to run rows together")
+    batched = a.batched
+    if not isinstance(batched, bool):
+        raise TypeError(f"{cls.__name__}.batched must be a bool, not a {type(batched).__name__}")
+    if batched and not has_all:
+        raise TypeError(f"{cls.__name__} has batched=True but no call_all(items, *, state, timeout)")
+    if not batched and not has_call:
+        raise TypeError(f"{cls.__name__} has batched=False but no call(x, *, timeout)")
+
+
 def check_keys(a: Adapter) -> None:
     """Refuses `a` when an env var of its `keys` isn't set, before any call."""
     if missing := a.missing_keys():
@@ -342,6 +390,9 @@ def predict[I](a: Adapter[I], x: I, *, timeout: float = DEFAULT_TIMEOUT) -> dict
     `error` (type, status, transient, message and traceback), `cost` (with `wall_s` and `attempts`), `job_id`,
     `timeout_s` and `captured_at`.
     """
+    if type(a).call is Adapter.call:
+        raise TypeError(f"{type(a).__name__} has no call(x, *, timeout); run a batched adapter through "
+                        "Benchmark.predict")
     check_keys(a)
     budget = Budget(timeout)
     started = time.time()
@@ -383,8 +434,32 @@ def predict[I](a: Adapter[I], x: I, *, timeout: float = DEFAULT_TIMEOUT) -> dict
     return rec if error is not None else reread(a, x, rec)
 
 
-def record(a: Adapter, got: Call | None, error: errors.SystemFailed | None, *, attempts: int, timeout: float,
-           wall_s: float, at: str, spent: Sequence[Cost] = ()) -> dict[str, Any]:
+def settle[I](a: Adapter[I], x: I, result: Call | errors.SystemFailed, *,
+              timeout: float | None = None, wall_s: float | None = None) -> dict[str, Any]:
+    """Turns one `Call` or `SystemFailed` yielded by `Adapter.call_all` into a row's record under the same rules
+    as `predict`: an account failure raises `PermissionError`, `read` raising `SystemFailed` records `Unreadable`,
+    and any other bug in `read` carries `unread` so the paid answer is kept."""
+    if isinstance(result, Call):
+        if not isinstance(result.cost, Cost):
+            raise TypeError(f"{type(a).__name__}.call_all yielded Call.cost of type {type(result.cost).__name__}, "
+                            "not adapter.Cost")
+        got, error, spent = result, None, ()
+    elif isinstance(result, errors.SystemFailed):
+        if a.account_failure(result):
+            raise PermissionError(f"{a.label}: {result}; fix the account (its key, its credits), then resume the "
+                                  "run") from result
+        got, error = None, result
+        spent = (result.cost,) if isinstance(result.cost, Cost) else ()
+    else:
+        raise TypeError(f"{type(a).__name__}.call_all must yield (row_id, Call | SystemFailed), not "
+                        f"{type(result).__name__}")
+    rec = record(a, got, error, attempts=1, timeout=timeout, wall_s=wall_s,
+                 at=time.strftime("%Y-%m-%dT%H:%M:%S"), spent=spent)
+    return rec if error is not None else reread(a, x, rec)
+
+
+def record(a: Adapter, got: Call | None, error: errors.SystemFailed | None, *, attempts: int,
+           timeout: float | None, wall_s: float | None, at: str, spent: Sequence[Cost] = ()) -> dict[str, Any]:
     """A row's record from what the calls returned, the answer or the failure, with every paid attempt's cost.
     `reread` fills in its `output`."""
     costs = [*spent, *([got.cost] if got is not None else [])]

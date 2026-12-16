@@ -5,6 +5,7 @@ and is raised as it is. So:
 
 - `SystemFailed` (and its kinds `SystemTimeout`, `SystemUnreachable` and `Unreadable`): the system failed on one
   row, which is recorded and fails;
+- `Pending`: a batched adapter has rows still in flight in an external batch, which waits for a later resume;
 - `Unscored`: a scorer couldn't score one row (a judge that didn't answer), which waits for a later grading; and
 - anything else is a native exception (`ValueError` for wrong input, `PermissionError` for an account that
   can't pay, and so on), raised as it is, with a note from `noted` saying which class and which row.
@@ -21,6 +22,15 @@ from typing import Any
 # Note: whether a retry can help is decided from the HTTP status, never from the message, whose wording drifts.
 TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 CAP = 4000   # the most characters of a message or traceback written to a file
+
+
+class Pending(Exception):
+    """A batched adapter still has rows in flight in an external batch.
+
+    Raise it from `Adapter.call_all` after yielding every settled row, when the rest are still running elsewhere.
+    `Benchmark.predict` and `Benchmark.run` let it propagate without marking unsettled rows failed and without
+    grading; on `resume`, the core selects the remaining rows from `records/` and passes `state` back so the
+    adapter can pick up its batch ids."""
 
 
 class Unscored(Exception):

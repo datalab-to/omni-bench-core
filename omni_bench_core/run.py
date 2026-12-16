@@ -36,6 +36,7 @@ class Run:
         <folder>/
           settings.json           the question, the timeout, and the launch (when, and what the caller added)
           server.json             for a served system: what its server said at each launch (`served_by`)
+          .batch/                 for a batched system: scratch metadata kept across resumes
           records/<id>.json       everything `adapter.predict` returned for each row: the source of truth
           predictions/<id>.json   each row's output alone, which is all grading reads
           <scorer>/               each scorer's scores.jsonl, summary.json and details/

@@ -32,7 +32,8 @@ Two limits are deliberate:
 
 - a dataset is a folder or an `hf://` address, never rows made in code, because a run folder records which
   dataset its answers are for; and
-- an adapter calls one row at a time; a model that batches is served, and its adapter calls the server.
+- a local model that batches is served, and its adapter calls the server; an external batch API overrides
+  `call_all`.
 
 ## Community
 
