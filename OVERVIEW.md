@@ -174,7 +174,8 @@ A system whose answers come from a server you run (a model served by vLLM, a pip
 `adapter.Served`. How a model is served decides its answers as much as how it is asked, so it is an option,
 `served`, and part of the run's question: its weights, their revision, its software and its flags. `server`
 asks the server what it serves, and before any call a run refuses a server that says otherwise about any key
-it reports. Where the server is, its `base_url`, is recorded but not part of the question (`located`), so the same
+it reports (recursing where both sides hold a dict), or any key of `served` the server omits unless `stated`
+names its dotted path (with `*` matching one segment). Where the server is, its `base_url`, is recorded but not part of the question (`located`), so the same
 model served beside a run or at a shared endpoint asks the same question. Anything else the server says about
 itself (`details`, such as vLLM's whole engine config) is recorded, launch by launch, in the run's server.json, and
 never compared:
@@ -185,7 +186,7 @@ class MyModel(adapter.Served):
     base_url: str = "http://127.0.0.1:8000"
 
     def call(self, x, *, timeout): ...
-    stated = ("args",)                      # what vLLM can't report about itself: taken as served says
+    stated = ("args",)                      # what the server can't report (dotted paths, `*` for one segment)
 
     def server(self, *, timeout):           # what the server says it serves, such as {weights, revision, vllm}
         return httpx.get(f"{self.base_url}/served", timeout=timeout).json()

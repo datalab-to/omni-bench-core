@@ -203,9 +203,11 @@ class Served[I](Adapter[I]):
 
     and part of the run's question, so two servings of a model are two runs, and a run is never resumed against
     another one. Where the server is, `base_url`, is not part of it (`located`): the same model served beside a run or
-    at an endpoint asks the same question. `server` asks the server what it serves; before any call, a run refuses a server that says
-    something other than `served` about any key it reports, and a key of `served` the server doesn't report
-    unless the class names it in `stated` (`check_served`). A stated key (vLLM's flags, which vLLM can't report)
+    at an endpoint asks the same question. `server` asks the server what it serves; before any call, a run refuses a
+    server that says something other than `served` about any key it reports (recursing where both hold a dict, so a
+    partial dict from the server is checked key by key), and any key of `served` the server doesn't report unless the
+    class names it in `stated` (`check_served`). Entries in `stated` are dotted paths where `*` as a whole segment
+    matches one key (such as `"args"` or `"sidecars.*.args"`). A stated key (vLLM's flags, which vLLM can't report)
     is true when the server was started from `served`, and is the config's word otherwise."""
 
     stated: ClassVar[tuple[str, ...]] = ()
@@ -224,10 +226,61 @@ class Served[I](Adapter[I]):
         return {}
 
 
+def _stated(parts: tuple[str, ...], patterns: Sequence[str]) -> bool:
+    """Whether dotted path `parts` matches a pattern in `patterns`, with `*` matching one whole segment."""
+    joined = ".".join(parts)
+    for pat in patterns:
+        if "*" not in pat and pat == joined:
+            return True
+        p = pat.split(".")
+        if len(p) == len(parts) and all(a == "*" or a == b for a, b in zip(p, parts, strict=True)):
+            return True
+    return False
+
+
+def _paths(d: Mapping[str, Any], prefix: tuple[str, ...] = ()) -> list[str]:
+    """Dotted leaf paths of `d` (an empty dict counts as a leaf), in insertion order."""
+    out: list[str] = []
+    for k, v in d.items():
+        here = (*prefix, str(k))
+        if isinstance(v, dict) and v:
+            out.extend(_paths(v, here))
+        else:
+            out.append(".".join(here))
+    return out
+
+
+def _diff_served(got: Mapping[str, Any], served: Mapping[str, Any], stated: Sequence[str],
+                 prefix: tuple[str, ...] = ()) -> tuple[list[tuple[str, Any, Any]], list[str]]:
+    """Compares what a server reported (`got`) with `served`, recursing where both sides hold a dict. Returns
+    `(wrong, unknown)`: `(dotted_path, got_val, served_val)` mismatches, and dotted paths `served` names that `got`
+    omits and `stated` doesn't allow."""
+    wrong: list[tuple[str, Any, Any]] = []
+    unknown: list[str] = []
+    for k, v in got.items():
+        here = (*prefix, str(k))
+        if k not in served:
+            wrong.append((".".join(here), v, "(not given)"))
+        elif isinstance(v, dict) and isinstance(served[k], dict):
+            w, u = _diff_served(v, served[k], stated, here)
+            wrong.extend(w)
+            unknown.extend(u)
+        elif served[k] != v:
+            wrong.append((".".join(here), v, served[k]))
+    for k in served:
+        if k not in got:
+            missing = (*prefix, str(k))
+            if not _stated(missing, stated):
+                unknown.append(".".join(missing))
+    return wrong, unknown
+
+
 def check_served(a: Adapter, *, timeout: float = SERVER_TIMEOUT) -> dict[str, Any] | None:
     """Refuses a served system whose server says something other than its `served` about any key the server
-    reports, before any call. Returns what the server said, `{"server": ..., "details": ...}`, for the run to record;
-    None for a system that isn't `Served`."""
+    reports (recursing where both sides hold a dict, so keys omitted from a server's dict are checked against
+    `a.stated`), or whose `served` names a key the server doesn't report outside `a.stated` (dotted paths with `*`
+    as a single-segment wildcard), before any call. Returns what the server said, `{"server": ..., "details": ...}`,
+    for the run to record; None for a system that isn't `Served`."""
     if not isinstance(a, Served): return None
     try:
         got = a.server(timeout=timeout)
@@ -239,14 +292,16 @@ def check_served(a: Adapter, *, timeout: float = SERVER_TIMEOUT) -> dict[str, An
     if not isinstance(got, dict):
         raise TypeError(f"{type(a).__name__}.server must return a dict, not a {type(got).__name__}")
     errors.plain(got, f"what {a.label}'s server says it serves")
-    if wrong := [k for k, v in got.items() if k not in a.served or a.served[k] != v]:
+    wrong, unknown = _diff_served(got, a.served, a.stated)
+    if wrong:
         raise ValueError(f"{a.label}'s server serves something other than its served says: "
-                         + "; ".join(f"{k} is {got[k]!r} there and {a.served.get(k, '(not given)')!r} in served"
-                                     for k in wrong)
+                         + "; ".join(f"{k} is {gv!r} there and {sv!r} in served" for k, gv, sv in wrong)
                          + ". Serve what served says, or say in served what the server serves")
-    if unknown := sorted(set(a.served) - set(got) - set(a.stated)):
+    if unknown:
+        unknown.sort()
+        reported = _paths(got)
         raise ValueError(f"{a.label}'s served says {', '.join(unknown)}, which its server doesn't report and "
-                         f"{type(a).__name__} doesn't take as stated; its server reports {', '.join(got) or 'nothing'}"
+                         f"{type(a).__name__} doesn't take as stated; its server reports {', '.join(reported) or 'nothing'}"
                          + (f", and it takes {', '.join(a.stated)} as stated" if a.stated else ""))
     details = a.details(timeout=timeout)
     if not isinstance(details, dict):

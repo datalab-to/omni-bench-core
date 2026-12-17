@@ -1344,6 +1344,154 @@ def test_a_plus_set_adds_or_updates_a_leaf_key_in_an_existing_mapping(tmp: Path)
     refused(config.load, path, ["+newtop=1"], match="newtop: not a key a config has")
 
 
+def test_a_served_dict_is_compared_recursively_and_stated_takes_wildcards(tmp: Path) -> None:
+    """`check_served` recurses where both `server()` and `served` hold a dict, reports dotted paths on mismatch,
+    and matches omitted keys against `stated` using exact paths or single-segment `*` wildcards."""
+    import copy
+
+    @dataclasses.dataclass(frozen=True, kw_only=True)
+    class NestedServed(adapter.Served):
+        name: ClassVar[str] = "nested_served"
+        stated: ClassVar[tuple[str, ...]] = (
+            "args",
+            "org.flag",
+            "sidecars.*.args",
+            "sidecars.*.gpu",
+            "sidecars.*.gpus",
+            "sidecars.*.served_model_name",
+            "sidecars.*.env",
+            "sidecars.chandra-1.5.note",
+            "settings.extra",
+            "deep.*.*.tag",
+            "side*",
+        )
+        reply: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+        def call(self, x: Path, *, timeout: float) -> adapter.Call:
+            return adapter.Call(raw={"text": x.read_text()})
+
+        def server(self, *, timeout: float) -> dict[str, Any]:
+            return copy.deepcopy(self.reply)
+
+    got = {
+        "worker": "0.1.0",
+        "settings": {"mode": "fast"},
+        "sidecars": {
+            "chandra": {"weights": "org/c", "revision": "aaa", "vllm": "0.20.1"},
+            "chandra-1.5": {"weights": "org/c15", "revision": "bbb", "vllm": "0.20.2"},
+        },
+        "deep": {"x": {"y": {"v": 1}}},
+        "empty": {},
+    }
+    served = {
+        "worker": "0.1.0",
+        "args": ["--port", "8000"],
+        "org.flag": True,
+        "settings": {"mode": "fast", "extra": "ok"},
+        "sidecars": {
+            "chandra": {
+                "weights": "org/c", "revision": "aaa", "vllm": "0.20.1",
+                "args": ["--max-model-len", "8192"], "gpu": "H100", "gpus": 1,
+                "served_model_name": "chandra", "env": {"FOO": "bar"},
+            },
+            "chandra-1.5": {
+                "weights": "org/c15", "revision": "bbb", "vllm": "0.20.2",
+                "args": ["--max-model-len", "4096"], "gpu": "A100", "gpus": 2,
+                "served_model_name": "chandra-1.5", "note": "exact dotted key match",
+            },
+        },
+        "deep": {"x": {"y": {"v": 1, "tag": "t1"}}},
+        "empty": {},
+    }
+    res = adapter.check_served(NestedServed(base_url="http://a", served=served, reply=got))
+    assert res == {"server": got, "details": {}}, res
+
+    # nested leaf mismatch reports dotted path clearly
+    bad_rev = copy.deepcopy(got)
+    bad_rev["sidecars"]["chandra"]["revision"] = "zzz"
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=served, reply=bad_rev),
+            match="sidecars.chandra.revision is 'zzz' there and 'aaa' in served")
+
+    # extra nested key reported by server is refused with dotted path
+    extra_rep = copy.deepcopy(got)
+    extra_rep["sidecars"]["chandra"]["quantization"] = "fp8"
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=served, reply=extra_rep),
+            match="sidecars.chandra.quantization is 'fp8' there and '(not given)' in served")
+
+    # extra whole sidecar reported by server is refused
+    extra_sc = copy.deepcopy(got)
+    extra_sc["sidecars"]["rogue"] = {"weights": "org/r"}
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=served, reply=extra_sc),
+            match="sidecars.rogue is {'weights': 'org/r'} there and '(not given)' in served")
+
+    # stated key that server DOES report with a wrong value is still refused
+    bad_args = copy.deepcopy(got)
+    bad_args["sidecars"]["chandra"]["args"] = ["--wrong"]
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=served, reply=bad_args),
+            match="sidecars.chandra.args is ['--wrong'] there and ['--max-model-len', '8192'] in served")
+
+    # dict vs non-dict mismatch (both directions) reports dotted path
+    non_dict_got = copy.deepcopy(got)
+    non_dict_got["sidecars"]["chandra"] = "v1"
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=served, reply=non_dict_got),
+            match="sidecars.chandra is 'v1' there")
+    non_dict_served = copy.deepcopy(served)
+    non_dict_served["sidecars"]["chandra"] = "v1"
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=non_dict_served, reply=got),
+            match="sidecars.chandra is {'weights': 'org/c'")
+
+    # partial dict from server is checked key by key against stated
+    partial_got = copy.deepcopy(got)
+    partial_got["settings"] = {}
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=served, reply=partial_got),
+            match="says settings.mode")
+    partial_served = copy.deepcopy(served)
+    partial_served["settings"] = {"extra": "ok"}
+    assert adapter.check_served(NestedServed(base_url="http://a", served=partial_served, reply=partial_got))
+
+    # nested key in served omitted by server and not in stated is refused
+    typo_served = copy.deepcopy(served)
+    typo_served["sidecars"]["chandra"]["revison"] = "aaa"
+    said = refused(adapter.check_served, NestedServed(base_url="http://a", served=typo_served, reply=got),
+                   match="says sidecars.chandra.revison")
+    assert "sidecars.chandra.weights" in said and "sidecars.*.args" in said, said
+
+    # exact dotted path in stated does not match sibling keys
+    other_setting = copy.deepcopy(served)
+    other_setting["settings"]["other"] = "nope"
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=other_setting, reply=got),
+            match="says settings.other")
+
+    # whole sidecar in served omitted by server is refused (only sidecars.*.<field> is stated)
+    missing_sc = copy.deepcopy(served)
+    missing_sc["sidecars"]["ghost"] = {"weights": "org/g", "args": []}
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=missing_sc, reply=got),
+            match="says sidecars.ghost")
+
+    # * must be a whole segment: partial wildcards are literal, and * matches neither 0 nor 2 segments
+    refused(adapter.check_served, NestedServed(base_url="http://a", served={**served, "sidewalk": 1}, reply=got),
+            match="says sidewalk")
+    zero_seg = copy.deepcopy(served)
+    zero_seg["sidecars"]["args"] = ["--x"]
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=zero_seg, reply=got),
+            match="says sidecars.args")
+    two_seg_got = copy.deepcopy(got)
+    two_seg_got["sidecars"]["chandra"]["sub"] = {}
+    two_seg_served = copy.deepcopy(served)
+    two_seg_served["sidecars"]["chandra"]["sub"] = {"args": ["--x"]}
+    refused(adapter.check_served, NestedServed(base_url="http://a", served=two_seg_served, reply=two_seg_got),
+            match="says sidecars.chandra.sub.args")
+
+    # top-level "*" allows any omitted top-level key, not nested keys
+    @dataclasses.dataclass(frozen=True, kw_only=True)
+    class TopWildcard(NestedServed):
+        stated: ClassVar[tuple[str, ...]] = ("*",)
+
+    assert adapter.check_served(TopWildcard(base_url="http://a", served={"w": 1, "extra": 2}, reply={"w": 1}))
+    refused(adapter.check_served, TopWildcard(base_url="http://a", served={"a": {"b": 1}}, reply={"a": {}}),
+            match="says a.b")
+
+
 def test_a_folder_names_its_commit_and_a_resume_refuses_another(tmp: Path) -> None:
     d = dataset(tmp / "data")
     first = bench(d).run(GoldEcho(), tmp / "runs")["run"]
