@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.3 - 2026-12-17
+
+New:
+
+- `config.apply` (and `--set`) accepts a leading `+` (`+path=value`) to add or overwrite a leaf key inside
+  an existing mapping without touching sibling keys. Every parent segment must still exist and be a mapping,
+  and plain `--set path=value` stays strict.
+- `adapter.check_served` compares nested dicts recursively when both `server()` and `served` hold a dict at
+  the same key, reporting mismatches by dotted path. `Served.stated` now accepts dotted paths with `*` as a
+  single-segment wildcard (such as `"sidecars.*.args"`) to allow omitted nested keys.
+
 ## 0.14.2 - 2026-12-16
 
 New:
