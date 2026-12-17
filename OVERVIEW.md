@@ -445,7 +445,7 @@ system: {copy: {upper: true}}  # the one system, by the name the package gives i
 ```
 
 ```python
-c = config.load("copy.yaml", ["rows.sample=5"])          # --set path=value changes one value the file has
+c = config.load("copy.yaml", ["rows.sample=5"])          # --set path=value changes a value; +path=value adds a key to a mapping
 b = config.benchmark(c, Copying(), {"exact": Exact})     # the package names its scorers
 s = config.system(c, make)                               # and builds its systems: make(name, options)
 p = config.plan(c, b, s, "runs")

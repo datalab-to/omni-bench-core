@@ -1252,6 +1252,98 @@ def test_a_config_is_one_run_written_out_and_its_run_keeps_it_whole(tmp: Path) -
     assert config.apply(dotted, ["system.org/model-1.5.x.y=2"]) == {"system": {"org/model-1.5": {"x": {"y": 2}}}}
 
 
+def test_a_plus_set_adds_or_updates_a_leaf_key_in_an_existing_mapping(tmp: Path) -> None:
+    """`+path=value` inserts or overwrites a leaf key inside an existing dict without touching sibling keys, while
+    still refusing missing or non-dict parents, typos, ambiguous paths and new dotted leaf keys."""
+    import yaml
+
+    from omni_bench_core import config
+
+    base = {
+        "rows": {"sample": 0, "limit": 2, "only": None},
+        "list_val": [1, 2],
+        "system": {
+            "worker-parse": {
+                "served": {"settings": {"EXISTING": "keep"}, "empty": {}},
+                "count": 3,
+                "flag": True,
+                "label": "hi",
+            },
+        },
+    }
+    # adds a leaf key inside an existing mapping without touching siblings or mutating input
+    got = config.apply(base, [
+        "+system.worker-parse.served.settings.CHANDRA_SERVER_URL=https://example.com/v1",
+        "+system.worker-parse.served.empty.TIMEOUT=30",
+        "+system.worker-parse.served.empty.ENABLED=true",
+        "+system.worker-parse.served.empty.EMPTY=",
+        "+system.worker-parse.served.empty.TAGS=[a, b]",
+    ])
+    assert got["system"]["worker-parse"]["served"]["settings"] == {
+        "EXISTING": "keep",
+        "CHANDRA_SERVER_URL": "https://example.com/v1",
+    }
+    assert got["system"]["worker-parse"]["served"]["empty"] == {
+        "TIMEOUT": 30,
+        "ENABLED": True,
+        "EMPTY": "",
+        "TAGS": ["a", "b"],
+    }
+    assert "CHANDRA_SERVER_URL" not in base["system"]["worker-parse"]["served"]["settings"]
+    # updates an existing leaf key with + without wiping siblings
+    upd = config.apply(got, ["+system.worker-parse.served.settings.EXISTING=changed"])
+    assert upd["system"]["worker-parse"]["served"]["settings"] == {
+        "EXISTING": "changed",
+        "CHANDRA_SERVER_URL": "https://example.com/v1",
+    }
+    # sequential + can create a mapping and then add a leaf inside it
+    seq = config.apply(base, ["+system.worker-parse.served.empty.sub={}", "+system.worker-parse.served.empty.sub.k=1"])
+    assert seq["system"]["worker-parse"]["served"]["empty"] == {"sub": {"k": 1}}
+    # works when a parent key contains a dot
+    dotted = {"system": {"org/model-1.5": {"settings": {"A": 1}}}}
+    assert config.apply(dotted, ["+system.org/model-1.5.settings.B=2"]) == {
+        "system": {"org/model-1.5": {"settings": {"A": 1, "B": 2}}}
+    }
+    # + cannot add a brand-new leaf key that itself contains a dot
+    refused(config.apply, dotted, ["+system.org/model-1.5.settings.org/x-1.5=2"],
+            match="the config has no system.org/model-1.5.settings.org/x-1")
+    # + on an ambiguous dotted path still raises "could be read as"
+    ambig = {"system": {"m.x": {"v": {}}, "m": {"x": {"v": {}}}}}
+    refused(config.apply, ambig, ["+system.m.x.v.new=5"], match="could be read as")
+    # plain --set (without +) stays strict
+    refused(config.apply, base, ["system.worker-parse.served.settings.NEW=1"], match="the config has no")
+    # typos in parent segments still raise the "did you mean" ValueError
+    refused(config.apply, base, ["+system.worker-parse.servd.settings.NEW=1"],
+            match="did you mean system.worker-parse.served")
+    refused(config.apply, base, ["+system.worker-parse.served.setings.NEW=1"],
+            match="did you mean system.worker-parse.served.settings")
+    # missing intermediate parent segment (not just the final leaf) is refused
+    refused(config.apply, base, ["+system.worker-parse.served.missing.leaf=1"],
+            match="the config has no system.worker-parse.served.missing")
+    # + on a list or non-dict parent is refused with a clear ValueError naming the fix
+    refused(config.apply, base, ["+list_val.0=9"], match="list_val is a list")
+    refused(config.apply, base, ["+list_val.x=9"], match="list_val is a list")
+    said = refused(config.apply, base, ["+system.worker-parse.count.x=1"], match="is not a mapping")
+    assert "without '+'" in said, said
+    refused(config.apply, base, ["+system.worker-parse.flag.x=1"], match="is not a mapping")
+    refused(config.apply, base, ["+system.worker-parse.label.x=1"], match="is not a mapping")
+    refused(config.apply, base, ["+rows.only.x=1"], match="is not a mapping")
+    # malformed + forms are refused
+    refused(config.apply, base, ["+=1"], match="write path=value")
+    refused(config.apply, base, ["++rows.limit=1"], match="write path=value")
+    refused(config.apply, base, ["+rows.limit"], match="write path=value")
+    refused(config.apply, base, ["+system.worker-parse.served.settings.=1"], match="empty key")
+    # works end-to-end through config.load; an unknown top-level +key passes apply and is refused by Config
+    assert config.apply(base, ["+newtop=1"])["newtop"] == 1
+    full = {"dataset": str(dataset(tmp / "d-plus")), "manifest": "manifest.parquet", "scorers": {"exact": {}},
+            "rows": {"sample": 0, "limit": 0, "only": None}, "timeout": 60.0, "workers": 1,
+            "system": {"served_copy": {"base_url": "http://a", "served": {"settings": {"A": "1"}}}}}
+    (path := tmp / "plus.yaml").write_text(yaml.safe_dump(full))
+    loaded = config.load(path, ["+system.served_copy.served.settings.B=https://example.com/v1"])
+    assert loaded.system["served_copy"]["served"]["settings"] == {"A": "1", "B": "https://example.com/v1"}
+    refused(config.load, path, ["+newtop=1"], match="newtop: not a key a config has")
+
+
 def test_a_folder_names_its_commit_and_a_resume_refuses_another(tmp: Path) -> None:
     d = dataset(tmp / "data")
     first = bench(d).run(GoldEcho(), tmp / "runs")["run"]

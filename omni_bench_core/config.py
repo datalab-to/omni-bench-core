@@ -23,9 +23,11 @@
 
 A config never refers to another file and nothing in it has a default, so the file says the whole run. `--set`
 changes a value the file has, at its path (`system.datalab.mode=accurate`); a path the file hasn't is refused, so a
-mistyped one never adds a key. The value is read as YAML: `150`, `true`, `[a, b]`, `{exact_text: {}}`; quote one YAML
-would read as another kind (`'00123'`, `'no'`, `'1.10'`). A package adds
-what is its own by subclassing `Config` (another key, a check across keys); its scorers and systems are named by it.
+mistyped one never adds a key unless prefixed with `+` (`+system.worker.served.settings.KEY=value`), which adds or
+updates a leaf key inside an existing mapping without touching its siblings while still checking every parent segment.
+The value is read as YAML: `150`, `true`, `[a, b]`, `{exact_text: {}}`; quote one YAML would read as another kind
+(`'00123'`, `'no'`, `'1.10'`). A package adds what is its own by subclassing `Config` (another key, a check across
+keys); its scorers and systems are named by it.
 """
 
 from __future__ import annotations
@@ -87,8 +89,9 @@ class Config(pydantic.BaseModel):
 
 
 def load[C: Config](path: str | Path, sets: list[str] | None = None, model: type[C] = Config, **context: Any) -> C:
-    """The config in the YAML file at `path`, each of `sets` (`path=value`) applied, checked as `model` (a package's
-    subclass, given `context` while it checks)."""
+    """The config in the YAML file at `path`, each of `sets` (`path=value`, or `+path=value` to add or update a
+    leaf key in an existing mapping) applied, checked as `model` (a package's subclass, given `context` while it
+    checks)."""
     import yaml
 
     p = Path(path)
@@ -122,33 +125,47 @@ def parse[C: Config](c: dict[str, Any], where: str, model: type[C] = Config, **c
 
 
 def apply(c: dict[str, Any], sets: list[str]) -> dict[str, Any]:
-    """`c` with each of `sets`, `path=value`, in place of the value at its dotted path. A path `c` hasn't is
-    refused, with the nearest it has; the value is read as YAML."""
+    """`c` with each of `sets`, `path=value` or `+path=value`, applied at its dotted path; the value is read as
+    YAML. Without `+`, every segment must exist in `c` and a missing path is refused with the nearest key `c` has.
+    With a leading `+`, every parent segment must exist and be a mapping, and the final key (which cannot itself
+    contain a dot if new) is added or updated without touching its siblings."""
     import yaml
 
     out = copy.deepcopy(c)
     for s in sets:
-        path, eq, raw = s.partition("=")
-        if not eq or not path:
-            raise ValueError(f"--set {s!r}: write path=value, such as rows.sample=5")
+        raw_path, eq, raw = s.partition("=")
+        add = raw_path.startswith("+")
+        path = raw_path[1:] if add else raw_path
+        if not eq or not path or (add and path.startswith("+")):
+            raise ValueError(f"--set {s!r}: write path=value (or +path=value), such as rows.sample=5")
+        val = yaml.safe_load(raw) if raw.strip() else ""
         node, here, rest = out, [], path.split(".")
         while rest:
             if isinstance(node, list):
-                raise ValueError(f"--set {path}: {'.'.join(here)} is a list; set it whole, such as "  # noqa: TRY004
+                raise ValueError(f"--set {raw_path}: {'.'.join(here)} is a list; set it whole, such as "  # noqa: TRY004
                                  f"{'.'.join(here)}=[...]")
+            if add and not isinstance(node, dict):
+                at = ".".join(here) or "the config"
+                raise ValueError(f"--set {raw_path}: {at} is not a mapping (it is {node!r}); "  # noqa: TRY004
+                                 f"set {at} whole without '+', or change the file")
             # Note: a key may have a dot in it (a model id), so each way of splitting the path is tried.
             ns = [n for n in range(len(rest), 0, -1) if isinstance(node, dict) and ".".join(rest[:n]) in node]
             if len(ns) > 1:
-                raise ValueError(f"--set {path}: {'.'.join(rest)} could be read as "
+                raise ValueError(f"--set {raw_path}: {'.'.join(rest)} could be read as "
                                  + " or ".join(".".join(rest[:n]) for n in ns) + " under "
                                  + ('.'.join(here) or 'the config') + "; change the file instead")
             n = ns[0] if ns else 0
             if not n:
                 k = rest[0]
+                if add and len(rest) == 1:
+                    if not k:
+                        raise ValueError(f"--set {raw_path}: empty key under {'.'.join(here) or 'the config'}")
+                    node[k] = val
+                    break
                 have = sorted(map(str, node)) if isinstance(node, dict) else []
                 near = difflib.get_close_matches(k, have, n=1)
                 raise ValueError(
-                    f"--set {path}: the config has no {'.'.join([*here, k])}"
+                    f"--set {raw_path}: the config has no {'.'.join([*here, k])}"
                     + (f"; did you mean {'.'.join([*here, near[0]])}?" if near
                        else f"; {'.'.join(here) or 'it'} has {', '.join(have) or 'nothing'}")
                 )
@@ -156,7 +173,7 @@ def apply(c: dict[str, Any], sets: list[str]) -> dict[str, Any]:
             if rest:
                 node, here = node[k], [*here, k]
             else:
-                node[k] = yaml.safe_load(raw) if raw.strip() else ""
+                node[k] = val
     return out
 
 
