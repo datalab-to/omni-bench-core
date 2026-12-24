@@ -258,7 +258,8 @@ names the Hub's commit.
 
 A scorer is one way of grading: a frozen dataclass whose fields are its options. You write:
 
-- `headline`, a class attribute: the key of its summary that runs are compared by;
+- `headline`, a class attribute: the key of its summary that runs are compared by (its value None for a run it
+  isn't defined for);
 - `gold(row)`, abstract: reads the row's gold and checks it;
 - `score(pred, gold)`: compares one prediction with its gold and returns a `Score` (or write `score_all`);
 - `score_failure(gold)`, abstract: a failed row's score, no credit in the scorer's units; and
@@ -327,7 +328,10 @@ suite as well as the headline.
 `summarize` is the handoff. It gets every row's line, without its status, and returns the scorer's numbers. The
 core adds `rows`, `failed` (by cause), `coverage` (the share of rows scored), and the headline: `headline`, the
 value of the key the scorer's `headline` names, and `headline_is`, that key. It refuses a summary that uses one
-of those keys, or whose headline isn't a number from 0 to 1 where higher is better. How a headline is built is
+of those keys, or whose headline is neither a number from 0 to 1 where higher is better nor None. None says the
+run has no headline, because what the headline is built from isn't defined for it (a system that can't produce an
+output one of its parts grades); the scorer's other numbers still stand, and runs without a headline aren't ranked
+by it. How a headline is built is
 the scorer's choice: a mean over rows, a share pooled over characters, tests grouped and averaged.
 
 A summary counts failed rows in every number. To see how good the answers were apart from how many there were,
