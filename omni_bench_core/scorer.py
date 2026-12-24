@@ -85,7 +85,7 @@ class Scorer[R: data.Row, G, P](abc.ABC):
                 return {"exact": sum(x["exact"] for x in lines) / len(lines)}
 
     `headline` is required: the key of the summary runs are compared by, a number from 0 to 1 where higher is
-    better. `gold`, `score_failure` and `summarize` are abstract; `score` is required unless `score_all` is written
+    better, or None for a run it isn't defined for. `gold`, `score_failure` and `summarize` are abstract; `score` is required unless `score_all` is written
     instead. Optional, with defaults:
 
         name            the scorer's name; the class's name in snake case
@@ -598,8 +598,8 @@ def _same_keys(name: str, lines: Sequence[Line]) -> None:
 
 
 def _check_summary(name: str, s: Any, headline: str) -> None:
-    """Refuses a summary that isn't plain JSON, uses a key the core writes, or whose `headline` key isn't a number
-    from 0 to 1, before anything is written."""
+    """Refuses a summary that isn't plain JSON, uses a key the core writes, or whose `headline` key is neither a
+    number from 0 to 1 nor None (no headline for this run), before anything is written."""
     errors.plain(s, f"{name}.summarize's summary")
     if not isinstance(s, dict):
         raise ValueError(f"{name}.summarize must return a dict of its numbers; it returned {s!r:.120}")
@@ -609,7 +609,9 @@ def _check_summary(name: str, s: Any, headline: str) -> None:
         raise ValueError(f'{name}.headline is "{headline}", but summarize returned no such key; it returned '
                          f"{sorted(s)}")
     h = s[headline]
-    if isinstance(h, bool) or not isinstance(h, (int, float)) or not 0 <= h <= 1:
+    # Note: None says the run has no headline, when what it is built from isn't defined for the run (a system that
+    # can't produce an output a headline part grades); the scorer's other numbers still stand.
+    if h is not None and (isinstance(h, bool) or not isinstance(h, (int, float)) or not 0 <= h <= 1):
         raise ValueError(f'{name}.summarize returned "{headline}": {h!r}, its headline; it must be a number from 0 '
                          "to 1 where higher is better, so every headline reads one way (for an error rate, give "
-                         "1 - rate)")
+                         "1 - rate), or None when the run has no headline")

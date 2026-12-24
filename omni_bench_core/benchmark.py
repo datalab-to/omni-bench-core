@@ -351,7 +351,8 @@ def _headline(s: dict[str, Any]) -> str:
     """A summary's headline as the log line shows it, with how many rows were scored and why the rest failed."""
     # Note: scored as a count, since a share rounds 7665/7667 to 1.000.
     failed = ", ".join(f"{n} {c}" for c, n in s["failed"].items() if n) or "none"
-    return (f"{s['headline']:.4f} ({s['headline_is']}); {s['rows'] - sum(s['failed'].values())}/{s['rows']} scored, "
+    h = "none" if s["headline"] is None else f"{s['headline']:.4f}"
+    return (f"{h} ({s['headline_is']}); {s['rows'] - sum(s['failed'].values())}/{s['rows']} scored, "
             f"failed: {failed}")
 
 
