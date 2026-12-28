@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.4 - 2026-12-28
+
+New:
+
+- `Scorer.summarize` can return `None` for its `headline` key when the headline is not defined for a run
+  (for example, when a system cannot produce an output one of its parts grades); the scorer's other numbers
+  still stand, and the grade log line prints `none`.
+
 ## 0.14.3 - 2026-12-17
 
 New:
