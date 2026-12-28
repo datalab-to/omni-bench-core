@@ -85,8 +85,8 @@ class Scorer[R: data.Row, G, P](abc.ABC):
                 return {"exact": sum(x["exact"] for x in lines) / len(lines)}
 
     `headline` is required: the key of the summary runs are compared by, a number from 0 to 1 where higher is
-    better, or None for a run it isn't defined for. `gold`, `score_failure` and `summarize` are abstract; `score` is required unless `score_all` is written
-    instead. Optional, with defaults:
+    better, or None for a run it isn't defined for. `gold`, `score_failure` and `summarize` are abstract;
+    `score` is required unless `score_all` is written instead. Optional, with defaults:
 
         name            the scorer's name; the class's name in snake case
         prediction      what the scorer reads of a prediction; the prediction itself

@@ -330,9 +330,9 @@ core adds `rows`, `failed` (by cause), `coverage` (the share of rows scored), an
 value of the key the scorer's `headline` names, and `headline_is`, that key. It refuses a summary that uses one
 of those keys, or whose headline is neither a number from 0 to 1 where higher is better nor None. None says the
 run has no headline, because what the headline is built from isn't defined for it (a system that can't produce an
-output one of its parts grades); the scorer's other numbers still stand, and runs without a headline aren't ranked
-by it. How a headline is built is
-the scorer's choice: a mean over rows, a share pooled over characters, tests grouped and averaged.
+output one of its parts grades); the scorer's other numbers still stand, and runs without a headline aren't
+ranked by it. How a headline is built is the scorer's choice: a mean over rows, a share pooled over characters,
+tests grouped and averaged.
 
 A summary counts failed rows in every number. To see how good the answers were apart from how many there were,
 summarize the lines of `scores.jsonl` whose `status` is `scored`: each line holds its row's numbers. The core also
