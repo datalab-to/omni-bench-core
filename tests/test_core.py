@@ -1016,8 +1016,38 @@ def test_the_scorer_summarizes_the_scored_rows_and_the_core_checks_its_headline(
     refused(NoSummary, match="abstract method 'summarize'")             # Python refuses it: summarize is abstract
     refused(NoScoreFailure, match="abstract method 'score_failure'")    # a failed row's score is the scorer's too
     refused(bench, dataset(tmp / "d"), NoScore(), match="NoScore has neither score")
-    for value in (2.0, -0.1, True, None):
-        refused(bench(tmp / "d", Headline(value)).run, GoldEcho(), tmp / f"runs-{value}", match=f'"exact": {value}, its headline')
+    for value in (2.0, -0.1, True, False, "0.5"):
+        refused(bench(tmp / "d", Headline(value)).run, GoldEcho(), tmp / f"runs-{value}", match=f'"exact": {value!r}, its headline')
+    # None: the run has no headline (what it is built from isn't defined for it); the summary says so, and the log too
+    said: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: said.append(record.getMessage())
+    logging.getLogger("omni_bench_core").addHandler(handler)
+    logging.getLogger("omni_bench_core").setLevel(logging.INFO)
+    try:
+        g = bench(tmp / "d", Headline(None)).run(GoldEcho(), tmp / "runs-null-headline")
+    finally:
+        logging.getLogger("omni_bench_core").removeHandler(handler)
+    [name], s = list(g["scorers"].keys()), next(iter(g["scorers"].values()))
+    assert s["headline"] is None and s["exact"] is None and s["headline_is"] == "exact", g
+    disk = json.loads((tmp / "runs-null-headline" / g["run"] / name / "summary.json").read_text())
+    assert disk["headline"] is None and disk["exact"] is None, disk
+    assert any("headline none (exact)" in m for m in said), said
+    partial_mine = tmp / "partial-null-headline"
+    (partial_mine / "predictions").mkdir(parents=True)
+    (partial_mine / "predictions" / "a1.json").write_text(json.dumps({"text": TEXTS["a1"][1]}))
+    partial_said: list[str] = []
+    partial_handler = logging.Handler()
+    partial_handler.emit = lambda record: partial_said.append(record.getMessage())
+    logging.getLogger("omni_bench_core").addHandler(partial_handler)
+    logging.getLogger("omni_bench_core").setLevel(logging.INFO)
+    try:
+        pg = bench(tmp / "d", Headline(None)).grade(partial_mine, partial=True)
+    finally:
+        logging.getLogger("omni_bench_core").removeHandler(partial_handler)
+    ps = next(iter(pg["scorers"].values()))
+    assert ps["headline"] is None and ps["exact"] is None and ps["partial"]["no_answer"] > 0, pg
+    assert any("headline none (exact)" in m and "PARTIAL:" in m for m in partial_said), partial_said
     refused(bench(tmp / "d", NoHeadlineKey()).run, GoldEcho(), tmp / "runs-nokey", match='headline is "accuracy", but')
     refused(bench, tmp / "d", NoHeadline(), match="NoHeadline has no headline")
     refused(bench(tmp / "d", OffKeys()).run, Copy(), tmp / "runs-offkeys", match="gave row c1 the keys ['exact'], where")
